@@ -8,13 +8,13 @@ cat << END                                            >> $NGX_MAKEFILE
 
 # dogecoin-pq-wallet (cargo-owned binary).
 DOGE_WALLET_DIR = $DOGE_WALLET_DIR
-DOGE_WALLET_SO = $NGX_OBJS/ngx_http_dogecoin_pq_wallet_module.so
+DOGE_WALLET_SO = $NGX_OBJS/ngx_http_dogecoin_module.so
 
 modules: \$(DOGE_WALLET_SO)
 
 \$(DOGE_WALLET_SO): FORCE
-	cd \$(DOGE_WALLET_DIR) && cargo build --release -p ngx-dogecoin-pq-wallet
-	cp \$(DOGE_WALLET_DIR)/../target/release/libngx_dogecoin_pq_wallet.so \$@
+	cd \$(DOGE_WALLET_DIR) && cargo build --release -p ngx_dogecoin
+	cp \$(DOGE_WALLET_DIR)/../target/release/libngx_dogecoin.so \$@
 
 FORCE:
 

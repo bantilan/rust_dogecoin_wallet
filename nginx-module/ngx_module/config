@@ -3,7 +3,7 @@
 # Usage:
 #   ./configure --add-dynamic-module=/path/to/nginx-module/ngx_module ...
 #   make modules
-#   load_module objs/ngx_http_dogecoin_pq_wallet_module.so;
+#   load_module objs/ngx_http_dogecoin_module.so;
 #
 # The module binary is a Rust cdylib built by cargo (see
 # config.make); nginx's make only refreshes the objs/ copy.
@@ -11,7 +11,7 @@
 # NGINX_SOURCE_DIR (and NGINX_BUILD_DIR, once configured) to
 # point at it. `../build.sh` does all of this.
 
-ngx_addon_name=ngx_http_dogecoin_pq_wallet_module
+ngx_addon_name=ngx_http_dogecoin_module
 
 if [ "$ngx_module_link" != DYNAMIC ]; then
     echo "$0: error: dogecoin-pq-wallet builds as a dynamic module only;"

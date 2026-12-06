@@ -176,7 +176,7 @@ pub unsafe extern "C" fn merge_loc_conf(
 unsafe fn loc_conf_of_request(r: *mut ngx_http_request_t) -> *mut LocConf {
     // SAFETY: caller guarantees as documented.
     unsafe {
-        let index = NGX_HTTP_DOGECOIN_PQ_WALLET.ctx_index;
+        let index = NGX_HTTP_DOGECOIN.ctx_index;
         *(*r).loc_conf.add(index) as *mut LocConf
     }
 }
@@ -668,7 +668,7 @@ pub static mut DOGE_HTTP_MODULE: ngx_http_module_t = ngx_http_module_t {
 
 /// The module. No lifecycle hooks: the Tokio runtime and the Axum app are
 /// built lazily on the first request in each worker, never in the master.
-pub static mut NGX_HTTP_DOGECOIN_PQ_WALLET: ngx_module_t = ngx_module_t {
+pub static mut NGX_HTTP_DOGECOIN: ngx_module_t = ngx_module_t {
     ctx_index: MODULE_UNSET_INDEX,
     index: MODULE_UNSET_INDEX,
     name: ptr::null_mut(),
@@ -704,13 +704,13 @@ pub static mut NGX_HTTP_DOGECOIN_PQ_WALLET: ngx_module_t = ngx_module_t {
 #[no_mangle]
 #[allow(non_upper_case_globals)]
 pub static mut ngx_modules: [*const ngx_module_t; 2] =
-    [&raw const NGX_HTTP_DOGECOIN_PQ_WALLET, ptr::null()];
+    [&raw const NGX_HTTP_DOGECOIN, ptr::null()];
 
 /// Exported module names, null-terminated.
 #[no_mangle]
 #[allow(non_upper_case_globals)]
 pub static mut ngx_module_names: [*const c_char; 2] =
-    [c"ngx_http_dogecoin_pq_wallet_module".as_ptr(), ptr::null()];
+    [c"ngx_http_dogecoin_module".as_ptr(), ptr::null()];
 
 /// Exported module order (empty).
 #[no_mangle]

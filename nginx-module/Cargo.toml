@@ -1,5 +1,5 @@
 [package]
-name = "ngx-dogecoin-pq-wallet"
+name = "ngx_dogecoin"
 version = "0.1.0"
 edition = "2021"
 description = "nginx dynamic module for the experimental PQ Dogecoin wallet (in-process Axum dispatch)"

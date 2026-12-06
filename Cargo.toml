@@ -57,5 +57,5 @@ strip = true
 [workspace]
 members = ["nginx-module"]
 # Default cargo flows never need the nginx tree; build the module explicitly
-# with `cargo build -p ngx-dogecoin-pq-wallet` (see nginx-module/build.sh).
+# with `cargo build -p ngx_dogecoin` (see nginx-module/build.sh).
 default-members = ["."]

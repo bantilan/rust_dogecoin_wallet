@@ -1,4 +1,4 @@
-# ngx-dogecoin-pq-wallet — nginx dynamic module
+# ngx_dogecoin — nginx dynamic module
 
 Serves the experimental PQ Dogecoin wallet (same API + UI as `./run.sh`)
 from inside nginx: requests run through the unchanged
@@ -34,18 +34,18 @@ test-live.sh    boot real nginx, 11 HTTP checks, clean-log assertion
 ## Build / test
 
 ```bash
-./build.sh       # unit tests + objs/ngx_http_dogecoin_pq_wallet_module.so
+./build.sh       # unit tests + objs/ngx_http_dogecoin_module.so
 ./test-live.sh   # boots nginx on 127.0.0.1:18081, 11 checks (PORT=… to move)
 ```
 
-`cargo test -p ngx-dogecoin-pq-wallet` needs `NGINX_SOURCE_DIR` /
+`cargo test -p ngx_dogecoin` needs `NGINX_SOURCE_DIR` /
 `NGINX_BUILD_DIR` exported (build.sh does this); plain `cargo test` skips
 this package (not a default workspace member).
 
 ## Directives
 
 ```nginx
-load_module /path/to/objs/ngx_http_dogecoin_pq_wallet_module.so;
+load_module /path/to/objs/ngx_http_dogecoin_module.so;
 worker_processes 1;
 
 http {

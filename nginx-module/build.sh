@@ -3,7 +3,7 @@
 # nginx's exact configure arguments (plus our --add-dynamic-module), so the
 # module signature matches and the .so loads.
 #
-#   ./build.sh            # unit tests + objs/ngx_http_dogecoin_pq_wallet_module.so
+#   ./build.sh            # unit tests + objs/ngx_http_dogecoin_module.so
 #   NGINX_SRC=/path/to/nginx-1.31.10 ./build.sh
 #
 # The nginx source is copied to a scratch dir (never built in place); the
@@ -46,12 +46,12 @@ if [ -z "${BINDGEN_EXTRA_CLANG_ARGS:-}" ]; then
 fi
 
 echo "build.sh: unit tests (bridge, no nginx symbols)"
-cargo test --manifest-path "$MOD_DIR/../Cargo.toml" -p ngx-dogecoin-pq-wallet
+cargo test --manifest-path "$MOD_DIR/../Cargo.toml" -p ngx_dogecoin
 
 echo "build.sh: make modules"
 make -C "$SCRATCH" modules -j"$(nproc)"
 
-SO="$SCRATCH/objs/ngx_http_dogecoin_pq_wallet_module.so"
+SO="$SCRATCH/objs/ngx_http_dogecoin_module.so"
 ls -la "$SO"
 echo "build.sh: OK: $SO"
 echo "load with:  load_module $SO;"

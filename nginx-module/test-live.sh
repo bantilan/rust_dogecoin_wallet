@@ -5,14 +5,14 @@
 #   PORT=18082 ./test-live.sh # custom port
 #   KEEP=1 ./test-live.sh     # keep the temp dir for inspection
 #
-# Requires ./build.sh to have produced objs/ngx_http_dogecoin_pq_wallet_module.so.
+# Requires ./build.sh to have produced objs/ngx_http_dogecoin_module.so.
 # Nothing here touches mainnet, real wallets, or the system nginx config:
 # everything (config, DB path, prefix) lives in a mktemp dir.
 set -euo pipefail
 
 MOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$MOD_DIR/.." && pwd)"
-SO="$MOD_DIR/.nginx-build/objs/ngx_http_dogecoin_pq_wallet_module.so"
+SO="$MOD_DIR/.nginx-build/objs/ngx_http_dogecoin_module.so"
 PORT="${PORT:-18081}"
 KEEP="${KEEP:-0}"
 
