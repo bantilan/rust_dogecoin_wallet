@@ -42,27 +42,37 @@ test-live.sh    boot real nginx, 11 HTTP checks, clean-log assertion
 `NGINX_BUILD_DIR` exported (build.sh does this); plain `cargo test` skips
 this package (not a default workspace member).
 
-## Directives
+## Enabling it in your nginx config
+
+Build first (`./build.sh`), then add this — typically to
+`/etc/nginx/nginx.conf` or a site file. Adjust the repo path to yours:
 
 ```nginx
-load_module /path/to/objs/ngx_http_dogecoin_module.so;
-worker_processes 1;
+load_module /home/gamingph/Projects/DogecoinRustWallet/nginx-module/.nginx-build/objs/ngx_http_dogecoin_module.so;
+worker_processes 1;   # REQUIRED: sessions live in worker memory
 
 http {
-    # All optional. Absolute paths recommended: relative ones resolve
+    # All three optional, but use absolute paths: relative ones resolve
     # against the worker CWD (inherited from wherever nginx started).
-    dogecoin_pq_wallet_config /etc/dogecoin-pq-wallet/config.toml;  # default: config.toml
-    dogecoin_pq_wallet_mainnet off;                                  # default off; acts as --mainnet
-    dogecoin_pq_wallet_static /srv/dogecoin-pq-wallet/static;        # default: resolve_static_dir()
+    dogecoin_pq_wallet_config /home/gamingph/Projects/DogecoinRustWallet/config.toml;
+    dogecoin_pq_wallet_mainnet off;   # acts as the CLI --mainnet flag
+    dogecoin_pq_wallet_static /home/gamingph/Projects/DogecoinRustWallet/static;
 
     server {
-        listen 127.0.0.1:8080;
+        listen 127.0.0.1:8080;   # loopback only: this is a wallet with keys
         location / {
             dogecoin_pq_wallet on;   # default off; unset locations DECLINE to other handlers
         }
     }
 }
 ```
+
+Then `nginx -t` to check the syntax and `nginx -s reload` (or restart) to
+apply. `GET /health` should return `{"status":"ok"}`.
+
+Tip: for a permanent install, copy the `.so` somewhere stable such as
+`/usr/lib/nginx/modules/` and point `load_module` there instead of at the
+scratch-tree copy (which `./build.sh` wipes and rebuilds).
 
 Mainnet needs the same dual opt-in as the CLI: `mainnet_explicit = true`
 in the wallet config **and** `dogecoin_pq_wallet_mainnet on;`.
