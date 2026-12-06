@@ -1,0 +1,15 @@
+[Unit]
+Description=Wallet-only nginx instance (ngx_dogecoin module)
+After=network.target
+
+[Service]
+Type=forking
+PIDFile=/run/nginx-wallet.pid
+ExecStartPre=/usr/sbin/nginx -t -c /etc/nginx-wallet/nginx.conf -p /etc/nginx-wallet/
+ExecStart=/usr/sbin/nginx -c /etc/nginx-wallet/nginx.conf -p /etc/nginx-wallet/
+ExecReload=/usr/sbin/nginx -s reload -c /etc/nginx-wallet/nginx.conf -p /etc/nginx-wallet/
+ExecStop=/usr/sbin/nginx -s stop -c /etc/nginx-wallet/nginx.conf -p /etc/nginx-wallet/
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
