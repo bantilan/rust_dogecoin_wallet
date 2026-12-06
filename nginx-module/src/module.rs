@@ -15,9 +15,9 @@ use std::slice;
 
 use ngx::core::{NGX_CONF_ERROR, NGX_CONF_OK};
 use ngx::ffi::{
-    nginx_version, ngx_alloc_chain_link, ngx_array_push, ngx_buf_t, ngx_chain_t,
-    ngx_command_t, ngx_conf_t, ngx_http_conf_ctx_t, ngx_http_core_main_conf_t,
-    ngx_http_finalize_request, ngx_http_handler_pt, ngx_http_module_t, ngx_http_output_filter,
+    nginx_version, ngx_alloc_chain_link, ngx_array_push, ngx_buf_t, ngx_chain_t, ngx_command_t,
+    ngx_conf_t, ngx_http_conf_ctx_t, ngx_http_core_main_conf_t, ngx_http_finalize_request,
+    ngx_http_handler_pt, ngx_http_module_t, ngx_http_output_filter,
     ngx_http_phases_NGX_HTTP_CONTENT_PHASE, ngx_http_read_client_request_body, ngx_http_request_t,
     ngx_http_send_header, ngx_int_t, ngx_list_part_t, ngx_list_push, ngx_module_t, ngx_palloc,
     ngx_pcalloc, ngx_pool_t, ngx_read_file, ngx_str_t, ngx_table_elt_t, ngx_uint_t, off_t,
@@ -703,8 +703,7 @@ pub static mut NGX_HTTP_DOGECOIN: ngx_module_t = ngx_module_t {
 /// Exported module pointers, null-terminated.
 #[no_mangle]
 #[allow(non_upper_case_globals)]
-pub static mut ngx_modules: [*const ngx_module_t; 2] =
-    [&raw const NGX_HTTP_DOGECOIN, ptr::null()];
+pub static mut ngx_modules: [*const ngx_module_t; 2] = [&raw const NGX_HTTP_DOGECOIN, ptr::null()];
 
 /// Exported module names, null-terminated.
 #[no_mangle]

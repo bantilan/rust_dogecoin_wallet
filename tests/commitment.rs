@@ -2,11 +2,11 @@
 //! known mainnet OP_RETURN commitment scripts as byte-exact regression
 //! vectors. Pure offline: hashing + parsing only, no broadcast.
 
-use dogecoin_pq_wallet::crypto::commitment::{
+use rust_dogecoin_wallet::crypto::commitment::{
     build_opreturn, commitment32, parse_opreturn, verify_commitment, COMMIT_LEN,
     OPRETURN_SCRIPT_LEN, TAG_DILITHIUM2, TAG_FALCON512, TAG_RACCOONG44,
 };
-use dogecoin_pq_wallet::crypto::{self, Algorithm};
+use rust_dogecoin_wallet::crypto::{self, Algorithm};
 
 // Mainnet OP_RETURN scripts (pinned research, prior result 1).
 const FALCON_OPRETURN: &str =

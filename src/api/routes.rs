@@ -85,7 +85,7 @@ fn find_owned_index(
 pub async fn health() -> Response {
     api_json(
         StatusCode::OK,
-        &serde_json::json!({"status": "ok", "service": "dogecoin-pq-wallet"}),
+        &serde_json::json!({"status": "ok", "service": "rust-dogecoin-wallet"}),
     )
 }
 

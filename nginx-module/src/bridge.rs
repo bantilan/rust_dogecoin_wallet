@@ -3,7 +3,7 @@
 //!
 //! This module intentionally uses no nginx FFI, so it unit-tests without
 //! nginx symbols. The whole API is reused unchanged: requests run through
-//! the same [`dogecoin_pq_wallet::api::router`] the standalone server uses.
+//! the same [`rust_dogecoin_wallet::api::router`] the standalone server uses.
 //!
 //! Runtime/state lifecycle: nginx workers are forked processes, so the Tokio
 //! runtime and the Axum `Router` are built lazily on the first request in
@@ -15,9 +15,9 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use axum::body::Body;
-use dogecoin_pq_wallet::api;
-use dogecoin_pq_wallet::config::Config;
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
+use rust_dogecoin_wallet::api;
+use rust_dogecoin_wallet::config::Config;
 use tower::ServiceExt as _;
 
 /// Largest response body collected from the Axum app (QR SVG, CSV, backups).
@@ -31,7 +31,7 @@ pub struct GlobalOpts {
     pub config_path: Option<String>,
     /// Acts as the CLI `--mainnet` flag in the dual mainnet gate.
     pub mainnet: bool,
-    /// None = [`dogecoin_pq_wallet::api::resolve_static_dir`].
+    /// None = [`rust_dogecoin_wallet::api::resolve_static_dir`].
     pub static_dir: Option<String>,
 }
 

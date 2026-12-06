@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the dogecoin-pq-wallet nginx dynamic module against the INSTALLED
+# Build the rust-dogecoin-wallet nginx dynamic module against the INSTALLED
 # nginx's exact configure arguments (plus our --add-dynamic-module), so the
 # module signature matches and the .so loads.
 #

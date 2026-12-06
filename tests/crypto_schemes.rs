@@ -5,7 +5,7 @@
 //! Raccoon-G-44 availability gating, and size pins against the upstream
 //! wire formats (libdogecoin 0.1.5-dev @ bf3f9df research). Pure offline.
 
-use dogecoin_pq_wallet::crypto::{self, Algorithm, CryptoError, SignatureScheme, ALL_ALGORITHMS};
+use rust_dogecoin_wallet::crypto::{self, Algorithm, CryptoError, SignatureScheme, ALL_ALGORITHMS};
 
 fn tamper(mut bytes: Vec<u8>) -> Vec<u8> {
     assert!(!bytes.is_empty());
@@ -93,7 +93,7 @@ fn ecdsa_rejects_invalid_signatures() {
 
 #[test]
 fn ecdsa_der_compact_encodings_roundtrip() {
-    use dogecoin_pq_wallet::crypto::ecdsa;
+    use rust_dogecoin_wallet::crypto::ecdsa;
     let s = crypto::scheme(Algorithm::Ecdsa);
     let kp = s.keygen().unwrap();
     let digest = [0x77u8; 32];
@@ -190,7 +190,7 @@ fn dilithium2_rejects_invalid_signatures() {
 
 #[test]
 fn dilithium2_modern_and_legacy_variants_do_not_cross_verify() {
-    use dogecoin_pq_wallet::crypto::dilithium::Dilithium2Scheme;
+    use rust_dogecoin_wallet::crypto::dilithium::Dilithium2Scheme;
     let modern = crypto::scheme(Algorithm::Dilithium2);
     let legacy = Dilithium2Scheme::legacy();
     let msg = [0x5Au8; 32];
@@ -207,7 +207,7 @@ fn dilithium2_modern_and_legacy_variants_do_not_cross_verify() {
 
 #[test]
 fn raccoong44_size_pins_and_availability_gate() {
-    use dogecoin_pq_wallet::crypto::raccoon;
+    use rust_dogecoin_wallet::crypto::raccoon;
     // Wire-size pins from the pinned libdogecoin in-tree port.
     assert_eq!(raccoon::PUBLIC_KEY_LEN, 16144);
     assert_eq!(raccoon::SECRET_KEY_LEN, 32272);
@@ -237,7 +237,7 @@ fn raccoong44_size_pins_and_availability_gate() {
 
 #[test]
 fn secret_bytes_debug_never_leaks() {
-    use dogecoin_pq_wallet::crypto::SecretBytes;
+    use rust_dogecoin_wallet::crypto::SecretBytes;
     for a in [
         Algorithm::Ecdsa,
         Algorithm::Falcon512,

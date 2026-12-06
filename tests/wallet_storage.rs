@@ -2,10 +2,10 @@
 //! create / unlock, SQLite storage, and encrypted backup export / restore.
 //! KDF uses minimal in-test params (fast); production defaults are separate.
 
-use dogecoin_pq_wallet::config::Network;
-use dogecoin_pq_wallet::storage::backup::{export_backup, import_backup, BackupWallet};
-use dogecoin_pq_wallet::storage::{Storage, StoredTx, StoredUtxo};
-use dogecoin_pq_wallet::wallet::{derive_key, random_salt, seal, KdfParams, Wallet, WalletError};
+use rust_dogecoin_wallet::config::Network;
+use rust_dogecoin_wallet::storage::backup::{export_backup, import_backup, BackupWallet};
+use rust_dogecoin_wallet::storage::{Storage, StoredTx, StoredUtxo};
+use rust_dogecoin_wallet::wallet::{derive_key, random_salt, seal, KdfParams, Wallet, WalletError};
 
 fn kdf() -> KdfParams {
     KdfParams::new(8, 1, 1).unwrap() // minimal, test-only params

@@ -1,4 +1,4 @@
-# dogecoin-pq-wallet nginx addon (dynamic only).
+# ngx_dogecoin nginx addon (dynamic only).
 #
 # Usage:
 #   ./configure --add-dynamic-module=/path/to/nginx-module/ngx_module ...
@@ -14,13 +14,13 @@
 ngx_addon_name=ngx_http_dogecoin_module
 
 if [ "$ngx_module_link" != DYNAMIC ]; then
-    echo "$0: error: dogecoin-pq-wallet builds as a dynamic module only;"
+    echo "$0: error: ngx_dogecoin builds as a dynamic module only;"
     echo "use --add-dynamic-module instead of --add-module."
     exit 1
 fi
 
 if [ "$HTTP" = NO ]; then
-    echo "$0: error: dogecoin-pq-wallet requires the http module."
+    echo "$0: error: ngx_dogecoin requires the http module."
     exit 1
 fi
 

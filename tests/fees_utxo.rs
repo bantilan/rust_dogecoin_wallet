@@ -1,12 +1,12 @@
 //! Stage 5 integration tests: fee calculation + floors and UTXO selection.
 //! All money is integer koinu; floors come from the pinned research.
 
-use dogecoin_pq_wallet::transaction::fees::{
+use rust_dogecoin_wallet::transaction::fees::{
     check_carrier_output, check_tx_c_fee, check_tx_r_fee, kb_ceil, required_tx_r_fee,
     CARRIER_OUTPUT_KOINU, TX_C_MIN_KOINU, TX_R_PER_KB_KOINU,
 };
-use dogecoin_pq_wallet::transaction::utxo::{select_utxos, Utxo};
-use dogecoin_pq_wallet::transaction::TxError;
+use rust_dogecoin_wallet::transaction::utxo::{select_utxos, Utxo};
+use rust_dogecoin_wallet::transaction::TxError;
 
 fn utxo(vout: u32, value: i64) -> Utxo {
     Utxo {

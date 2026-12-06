@@ -2,7 +2,7 @@
 
 Serves the experimental PQ Dogecoin wallet (same API + UI as `./run.sh`)
 from inside nginx: requests run through the unchanged
-`dogecoin_pq_wallet::api::router` in-process, so behavior matches the
+`rust_dogecoin_wallet::api::router` in-process, so behavior matches the
 standalone server exactly.
 
 > Same Phase-1 honesty applies: testnet default, PQ proofs supplementary,

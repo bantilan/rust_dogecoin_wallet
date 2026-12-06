@@ -247,7 +247,7 @@ impl CoreRpcProvider {
     pub fn request_body(method: &str, params: &serde_json::Value) -> String {
         serde_json::json!({
             "jsonrpc": "1.0",
-            "id": "dogecoin-pq-wallet",
+            "id": "rust-dogecoin-wallet",
             "method": method,
             "params": params,
         })

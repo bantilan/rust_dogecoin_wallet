@@ -476,38 +476,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dogecoin-pq-wallet"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "argon2",
- "axum",
- "bs58",
- "chacha20poly1305",
- "clap",
- "hex",
- "libc",
- "pqcrypto-dilithium",
- "pqcrypto-falcon",
- "pqcrypto-mldsa",
- "pqcrypto-traits",
- "rand",
- "ripemd",
- "rusqlite",
- "rustls",
- "secp256k1",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "webpki-roots",
- "zeroize",
-]
-
-[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -959,10 +927,10 @@ name = "ngx_dogecoin"
 version = "0.1.0"
 dependencies = [
  "axum",
- "dogecoin-pq-wallet",
  "http",
  "libc",
  "ngx",
+ "rust-dogecoin-wallet",
  "serde_json",
  "tokio",
  "tower",
@@ -1292,6 +1260,38 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "smallvec",
+]
+
+[[package]]
+name = "rust-dogecoin-wallet"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argon2",
+ "axum",
+ "bs58",
+ "chacha20poly1305",
+ "clap",
+ "hex",
+ "libc",
+ "pqcrypto-dilithium",
+ "pqcrypto-falcon",
+ "pqcrypto-mldsa",
+ "pqcrypto-traits",
+ "rand",
+ "ripemd",
+ "rusqlite",
+ "rustls",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

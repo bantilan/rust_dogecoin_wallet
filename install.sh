@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh — reproducible native dependencies for dogecoin-pq-wallet.
+# install.sh — reproducible native dependencies for rust-dogecoin-wallet.
 #
 # Pins (per synthesis ref prior-result-5, verified against source 2026-12-06):
 #   libdogecoin: dogecoinfoundation/libdogecoin branch 0.1.5-dev @ bf3f9df

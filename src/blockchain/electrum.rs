@@ -46,7 +46,7 @@ pub const MAINNET_GENESIS: &str =
 /// Cap on one Electrum response line (bounds memory on hostile input).
 const MAX_LINE: usize = 64 * 1024 * 1024;
 
-const CLIENT_NAME: &str = "dogecoin-pq-wallet/0.1";
+const CLIENT_NAME: &str = "rust-dogecoin-wallet/0.1";
 const PROTOCOL_WANT: &str = "1.4";
 
 // ---------------------------------------------------------------------------

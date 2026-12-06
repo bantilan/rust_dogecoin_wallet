@@ -1,4 +1,4 @@
-# dogecoin-pq-wallet example configuration.
+# rust-dogecoin-wallet example configuration.
 # Copy to config.toml and adjust. SAFETY: network defaults to testnet;
 # mainnet requires explicit opt-in (see [network] below).
 

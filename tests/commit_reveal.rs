@@ -3,19 +3,19 @@
 //! only "broadcast" target is the in-memory MockProvider, which records
 //! instead of sending.
 
-use dogecoin_pq_wallet::blockchain::{
+use rust_dogecoin_wallet::blockchain::{
     BroadcastConfirm, BroadcastPolicy, ChainProvider, MockProvider,
 };
-use dogecoin_pq_wallet::config::Network;
-use dogecoin_pq_wallet::crypto::{self, Algorithm};
-use dogecoin_pq_wallet::transaction::commit::{build_and_sign_commit_tx, build_commit_tx};
-use dogecoin_pq_wallet::transaction::reveal::build_reveal_tx;
-use dogecoin_pq_wallet::transaction::sign::verify_p2pkh_input;
-use dogecoin_pq_wallet::transaction::{parse_legacy, TxError, TxIn, TxOut, TxTemplate};
-use dogecoin_pq_wallet::verification::{
+use rust_dogecoin_wallet::config::Network;
+use rust_dogecoin_wallet::crypto::{self, Algorithm};
+use rust_dogecoin_wallet::transaction::commit::{build_and_sign_commit_tx, build_commit_tx};
+use rust_dogecoin_wallet::transaction::reveal::build_reveal_tx;
+use rust_dogecoin_wallet::transaction::sign::verify_p2pkh_input;
+use rust_dogecoin_wallet::transaction::{parse_legacy, TxError, TxIn, TxOut, TxTemplate};
+use rust_dogecoin_wallet::verification::{
     verify_commitment_only, verify_full_reveal, VerificationStatus,
 };
-use dogecoin_pq_wallet::wallet::{hash160, p2pkh_script};
+use rust_dogecoin_wallet::wallet::{hash160, p2pkh_script};
 
 const CARRIER_VALUE: i64 = 100_000_000; // 1 DOGE per carrier output
 
@@ -65,7 +65,7 @@ fn full_roundtrip(algorithm: Algorithm, carrier_count: usize) {
     assert_eq!(txc.vout[0].value_koinu, 500_000_000 - carrier_total);
     assert_eq!(txc.vout[1].value_koinu, 0);
     assert!(verify_p2pkh_input(&txc, 0, &spk));
-    assert!(dogecoin_pq_wallet::crypto::commitment::verify_commitment(
+    assert!(rust_dogecoin_wallet::crypto::commitment::verify_commitment(
         &kp.pk, &pq_sig, &commit
     ));
 
@@ -262,7 +262,7 @@ fn commit_tx_rejects_bad_shapes() {
 
 #[test]
 fn ecdsa_p2pkh_sign_verify_roundtrip_and_output_tamper() {
-    use dogecoin_pq_wallet::transaction::sign::sign_p2pkh_input;
+    use rust_dogecoin_wallet::transaction::sign::sign_p2pkh_input;
     let (mut tx, spk, sk) = base_and_key();
     let pk = sign_p2pkh_input(&mut tx, 0, &spk, &sk).unwrap();
     assert_eq!(pk.len(), 33);

@@ -1,4 +1,4 @@
-//! dogecoin-pq-wallet — experimental Post-Quantum Dogecoin wallet.
+//! rust-dogecoin-wallet — experimental Post-Quantum Dogecoin wallet.
 //!
 //! Testnet default; mainnet requires explicit opt-in (`--mainnet` + config).
 //! Stage 3: Argon2id + AEAD wallet, SQLite storage, tx build/sign/verify,
@@ -9,7 +9,7 @@
 // stages are wired.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use dogecoin_pq_wallet::{
+use rust_dogecoin_wallet::{
     api, benchmark, config, crypto, storage, transaction, verification, wallet,
 };
 
@@ -19,7 +19,7 @@ use config::{Config, Network};
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "dogecoin-pq-wallet",
+    name = "rust-dogecoin-wallet",
     version,
     about = "Experimental PQ Dogecoin wallet (testnet default)"
 )]
@@ -195,7 +195,7 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("dogecoin_pq_wallet=info".parse().unwrap()),
+                .add_directive("rust_dogecoin_wallet=info".parse().unwrap()),
         )
         .init();
 

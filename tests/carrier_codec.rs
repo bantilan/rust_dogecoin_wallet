@@ -6,14 +6,14 @@
 //! `<TAG8><HDR8><CHUNK0><CHUNK1><CHUNK2><redeem>`, HDR8
 //! `[ver=01, idx, total, 00, pk_len BE u16, full_len BE u16]`, ≤520 B chunks.
 
-use dogecoin_pq_wallet::carrier::{
+use rust_dogecoin_wallet::carrier::{
     build_hdr8, build_part_scriptsig, chunk_full, expected_parts, parse_part_scriptsig, reassemble,
     CarrierError, CarrierPart, CARRIER_SPK, CHUNKS_PER_PART, CHUNK_MAX, PART_CAPACITY,
     REDEEM_SCRIPT,
 };
-use dogecoin_pq_wallet::crypto::Algorithm;
-use dogecoin_pq_wallet::transaction::sign::push_data;
-use dogecoin_pq_wallet::wallet::{hash160, p2sh_script};
+use rust_dogecoin_wallet::crypto::Algorithm;
+use rust_dogecoin_wallet::transaction::sign::push_data;
+use rust_dogecoin_wallet::wallet::{hash160, p2sh_script};
 
 fn patterned(len: usize, seed: u8) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8 ^ seed).collect()

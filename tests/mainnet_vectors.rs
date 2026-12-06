@@ -5,13 +5,15 @@
 //! STRICTLY OFFLINE: parsing + hashing only. Nothing here broadcasts, and
 //! nothing here needs a node.
 
-use dogecoin_pq_wallet::carrier::{
+use rust_dogecoin_wallet::carrier::{
     build_hdr8, chunk_full, expected_parts, CARRIER_SPK, REDEEM_SCRIPT,
 };
-use dogecoin_pq_wallet::crypto::commitment::{build_opreturn, parse_opreturn, OPRETURN_SCRIPT_LEN};
-use dogecoin_pq_wallet::crypto::Algorithm;
-use dogecoin_pq_wallet::transaction::{serial_to_txid_hex, txid_hex_to_serial};
-use dogecoin_pq_wallet::wallet::{hash160, p2sh_script};
+use rust_dogecoin_wallet::crypto::commitment::{
+    build_opreturn, parse_opreturn, OPRETURN_SCRIPT_LEN,
+};
+use rust_dogecoin_wallet::crypto::Algorithm;
+use rust_dogecoin_wallet::transaction::{serial_to_txid_hex, txid_hex_to_serial};
+use rust_dogecoin_wallet::wallet::{hash160, p2sh_script};
 
 /// One published PQ demonstration, per the pinned research.
 struct MainnetVector {

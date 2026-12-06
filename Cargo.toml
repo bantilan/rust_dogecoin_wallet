@@ -1,5 +1,5 @@
 [package]
-name = "dogecoin-pq-wallet"
+name = "rust-dogecoin-wallet"
 version = "0.1.0"
 edition = "2021"
 description = "Experimental Post-Quantum Dogecoin wallet (testnet default) — Rust/Axum/SQLite over libdogecoin FFI"
@@ -7,7 +7,7 @@ license = "MIT"
 build = "build.rs"
 
 [[bin]]
-name = "dogecoin-pq-wallet"
+name = "rust-dogecoin-wallet"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,8 +1,8 @@
 //! Stage 5 integration tests: legacy tx serialization / parsing and the
 //! legacy SIGHASH_ALL (`sighash32`) digest. Pure offline.
 
-use dogecoin_pq_wallet::transaction::sighash::{sighash32, SIGHASH_ALL};
-use dogecoin_pq_wallet::transaction::{
+use rust_dogecoin_wallet::transaction::sighash::{sighash32, SIGHASH_ALL};
+use rust_dogecoin_wallet::transaction::{
     parse_legacy, serial_to_txid_hex, txid_hex_to_serial, TxIn, TxOut, TxTemplate, COIN_KOINU,
 };
 

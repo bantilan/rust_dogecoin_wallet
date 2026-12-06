@@ -11,7 +11,7 @@ build = "build.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-dogecoin-pq-wallet = { path = ".." }
+rust-dogecoin-wallet = { path = ".." }
 # Pinned nginx FFI bindings (same pin as the local pagespeed-rust builds).
 ngx = "=0.5.1"
 libc = "0.2"

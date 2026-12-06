@@ -1,8 +1,8 @@
 //! Stage 5 integration tests: mainnet / testnet / regtest address
 //! validation, network constants, and P2PKH/P2SH script parsing.
 
-use dogecoin_pq_wallet::config::Network;
-use dogecoin_pq_wallet::wallet::{
+use rust_dogecoin_wallet::config::Network;
+use rust_dogecoin_wallet::wallet::{
     decode_address, encode_address, hash160, p2pkh_address, p2pkh_script, p2sh_script,
     parse_p2pkh_script, parse_p2sh_script,
 };

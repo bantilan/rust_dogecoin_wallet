@@ -1,4 +1,4 @@
-//! dogecoin-pq-wallet library root.
+//! rust-dogecoin-wallet library root.
 //!
 //! Testnet default; mainnet requires explicit opt-in. The binary
 //! (`src/main.rs`) is a thin CLI over these modules; integration tests in

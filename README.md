@@ -1,4 +1,4 @@
-# dogecoin-pq-wallet — experimental Post-Quantum Dogecoin wallet
+# rust-dogecoin-wallet — experimental Post-Quantum Dogecoin wallet
 
 Rust/Axum/SQLite wallet that adds a **supplementary** post-quantum signature
 layer (Falcon-512, ML-DSA-44/"dilithium2", Raccoon-G-44) on top of normal
