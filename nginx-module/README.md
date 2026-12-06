@@ -77,6 +77,71 @@ scratch-tree copy (which `./build.sh` wipes and rebuilds).
 Mainnet needs the same dual opt-in as the CLI: `mainnet_explicit = true`
 in the wallet config **and** `dogecoin_pq_wallet_mainnet on;`.
 
+## Serving under a sub-path
+
+To serve the wallet at `/dogecoin` instead of `/`, add the location-scoped
+strip directive (inherited by nested locations):
+
+```nginx
+location /dogecoin {
+    dogecoin_pq_wallet on;
+    dogecoin_pq_wallet_strip_prefix /dogecoin;
+}
+```
+
+`/dogecoin/health` then dispatches as `/health`, exact `/dogecoin` as `/`,
+and off-boundary hits (`/dogecoinfoo`) 404. The prefix must start with `/`
+and not end with one; anything else fails `nginx -t`.
+
+## Multi-site servers: dedicated instance
+
+`worker_processes` is global, so a shared nginx running `auto` cannot host
+this module safely (sessions live in worker memory; N workers means random
+logouts). Run a second, wallet-only nginx behind the main one, with the
+main instance reverse-proxying the wallet path to it:
+
+```nginx
+# /etc/nginx-wallet/nginx.conf (own pid, logs, temp paths; port 18081)
+load_module /usr/lib/nginx/modules/ngx_http_dogecoin_module.so;
+worker_processes 1;   # REQUIRED, and safe here: this instance only serves the wallet
+error_log /var/log/nginx-wallet/error.log warn;
+pid /run/nginx-wallet.pid;
+events { worker_connections 128; }
+http {
+    access_log /var/log/nginx-wallet/access.log;
+    client_body_temp_path /var/cache/nginx-wallet/client_temp;
+    proxy_temp_path /var/cache/nginx-wallet/proxy_temp;
+    fastcgi_temp_path /var/cache/nginx-wallet/fastcgi_temp;
+    uwsgi_temp_path /var/cache/nginx-wallet/uwsgi_temp;
+    scgi_temp_path /var/cache/nginx-wallet/scgi_temp;
+
+    dogecoin_pq_wallet_config /etc/nginx/dogecoin/config.toml;
+    dogecoin_pq_wallet_mainnet off;
+    dogecoin_pq_wallet_static /var/www/dogecoin;
+
+    server {
+        listen 127.0.0.1:18081;
+        location /dogecoin {
+            dogecoin_pq_wallet on;
+            dogecoin_pq_wallet_strip_prefix /dogecoin;
+        }
+    }
+}
+```
+
+```nginx
+# main nginx: proxy the public path to it (URI preserved; the inner
+# instance strips). pagespeed off: wallet responses must not be rewritten.
+location /dogecoin {
+    pagespeed off;
+    proxy_pass http://127.0.0.1:18081;
+}
+```
+
+Use absolute `db_path` in the wallet config (e.g.
+`/var/lib/dogecoin-wallet/wallet.db`, owned by the worker user): a relative
+one resolves against the worker CWD, which for system services is `/`.
+
 ## Behavior notes
 
 - Init is lazy per worker: the Tokio runtime and Axum app build on the

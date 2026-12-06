@@ -138,6 +138,30 @@ fn ensure_init() -> Result<(&'static App, &'static tokio::runtime::Runtime), Str
     }
 }
 
+/// Strips a location prefix (`/dogecoin`) from a raw origin-form URI, query
+/// preserved. The prefix must land on a path-segment boundary: an exact hit
+/// maps to `/`, a non-boundary hit (`/dogecoinfoo`) or a miss maps to `None`
+/// (caller answers 404). Pure and total over string inputs, so it unit-tests
+/// without globals.
+fn apply_strip_prefix(uri: &str, prefix: &str) -> Option<String> {
+    let (path, query) = match uri.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (uri, None),
+    };
+    let stripped = if path == prefix {
+        "/"
+    } else {
+        match path.strip_prefix(prefix) {
+            Some(rest) if rest.starts_with('/') => rest,
+            _ => return None,
+        }
+    };
+    match query {
+        Some(query) => Some(format!("{stripped}?{query}")),
+        None => Some(stripped.to_string()),
+    }
+}
+
 fn build_http_request(
     method: &str,
     uri: &str,
@@ -207,16 +231,29 @@ fn dispatch(
 }
 
 /// Handles one nginx request. Pure bytes in/out; the FFI layer owns all
-/// nginx interaction.
+/// nginx interaction. `strip_prefix` carries the location's
+/// `dogecoin_pq_wallet_strip_prefix` value, if set.
 pub fn handle_request(
     method: &str,
     uri: &str,
     headers: &[(Vec<u8>, Vec<u8>)],
     body: &[u8],
+    strip_prefix: Option<&str>,
 ) -> WalletResponse {
     let (app, rt) = match ensure_init() {
         Ok(pair) => pair,
         Err(message) => return WalletResponse::err(500, &message),
+    };
+    let owned;
+    let uri = match strip_prefix {
+        Some(prefix) => match apply_strip_prefix(uri, prefix) {
+            Some(stripped) => {
+                owned = stripped;
+                &owned
+            }
+            None => return WalletResponse::err(404, "not found"),
+        },
+        None => uri,
     };
     let req = match build_http_request(method, uri, headers, body) {
         Ok(req) => req,
@@ -234,7 +271,11 @@ mod tests {
     // The setters are thin wrappers, live-tested through real nginx.
 
     fn get(path: &str) -> WalletResponse {
-        handle_request("GET", path, &[], &[])
+        handle_request("GET", path, &[], &[], None)
+    }
+
+    fn get_prefixed(prefix: &str, path: &str) -> WalletResponse {
+        handle_request("GET", path, &[], &[], Some(prefix))
     }
 
     fn body_text(resp: &WalletResponse) -> String {
@@ -268,12 +309,15 @@ mod tests {
 
     #[test]
     fn bad_method_400() {
-        assert_eq!(400, handle_request("GE T", "/health", &[], &[]).status);
+        assert_eq!(
+            400,
+            handle_request("GE T", "/health", &[], &[], None).status
+        );
     }
 
     #[test]
     fn bad_uri_400() {
-        assert_eq!(400, handle_request("GET", "://[bad", &[], &[]).status);
+        assert_eq!(400, handle_request("GET", "://[bad", &[], &[], None).status);
     }
 
     #[test]
@@ -284,6 +328,7 @@ mod tests {
             "/api/estimate",
             &headers,
             br#"{"mode":"falcon512-reveal"}"#,
+            None,
         );
         assert_eq!(200, resp.status, "body: {}", body_text(&resp));
         assert!(body_text(&resp).contains("falcon512-reveal"));
@@ -299,7 +344,67 @@ mod tests {
             "/api/auth/login?wallet=x",
             &headers,
             br#"{"wallet":"nope-missing","password":"x"}"#,
+            None,
         );
         assert_eq!(401, resp.status, "body: {}", body_text(&resp));
+    }
+
+    #[test]
+    fn strip_prefix_shapes() {
+        // (uri, prefix) -> stripped URI; None answers 404.
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            ("/dogecoin", "/dogecoin", Some("/")),
+            ("/dogecoin/", "/dogecoin", Some("/")),
+            ("/dogecoin/health", "/dogecoin", Some("/health")),
+            (
+                "/dogecoin/api/auth/login?wallet=x",
+                "/dogecoin",
+                Some("/api/auth/login?wallet=x"),
+            ),
+            ("/dogecoinfoo", "/dogecoin", None),
+            ("/dogecoinfoo/bar", "/dogecoin", None),
+            ("/health", "/dogecoin", None),
+            ("/", "/dogecoin", None),
+        ];
+        for (uri, prefix, want) in cases {
+            assert_eq!(
+                want.map(str::to_string),
+                apply_strip_prefix(uri, prefix),
+                "uri={uri} prefix={prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefixed_health_ok() {
+        let resp = get_prefixed("/dogecoin", "/dogecoin/health");
+        assert_eq!(200, resp.status, "body: {}", body_text(&resp));
+        assert!(body_text(&resp).contains("\"ok\""));
+    }
+
+    #[test]
+    fn prefixed_exact_root_serves_index() {
+        let resp = get_prefixed("/dogecoin", "/dogecoin");
+        assert_eq!(200, resp.status, "body: {}", body_text(&resp));
+    }
+
+    #[test]
+    fn prefixed_boundary_rejects() {
+        assert_eq!(404, get_prefixed("/dogecoin", "/dogecoinfoo").status);
+        assert_eq!(404, get_prefixed("/dogecoin", "/health").status);
+    }
+
+    #[test]
+    fn prefixed_post_json() {
+        let headers = vec![(b"content-type".to_vec(), b"application/json".to_vec())];
+        let resp = handle_request(
+            "POST",
+            "/dogecoin/api/estimate",
+            &headers,
+            br#"{"mode":"falcon512-reveal"}"#,
+            Some("/dogecoin"),
+        );
+        assert_eq!(200, resp.status, "body: {}", body_text(&resp));
+        assert!(body_text(&resp).contains("falcon512-reveal"));
     }
 }

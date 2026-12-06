@@ -72,6 +72,16 @@ http {
         location / {
             dogecoin_pq_wallet on;
         }
+        # Prefixed location: /dogecoin/health dispatches as /health.
+        # The nested block inherits the prefix (merge path); the exact
+        # /dogecoin hit exercises the outer block directly.
+        location /dogecoin {
+            dogecoin_pq_wallet on;
+            dogecoin_pq_wallet_strip_prefix /dogecoin;
+            location /dogecoin/ {
+                dogecoin_pq_wallet on;
+            }
+        }
         # No directive here: the module must DECLINE and let nginx handle it.
         location /plain/ {
             return 200 'bypass-ok';
@@ -125,6 +135,13 @@ MATCH='falcon512-reveal' check "POST /api/estimate" 200 "http://127.0.0.1:$PORT/
     -H 'content-type: application/json' -d '{"mode":"falcon512-reveal"}'
 MATCH=''                check "POST /api/auth/login unknown wallet (401)" 401 "http://127.0.0.1:$PORT/api/auth/login?wallet=x" \
     -H 'content-type: application/json' -d '{"wallet":"nope-missing","password":"x"}'
+MATCH='"ok"'            check "GET /dogecoin/health (inherited strip)" 200 "http://127.0.0.1:$PORT/dogecoin/health"
+MATCH='testnet'         check "GET /dogecoin/api/status (inherited strip)" 200 "http://127.0.0.1:$PORT/dogecoin/api/status"
+MATCH='honesty\|Honesty\|PQ' check "GET /dogecoin (exact hit, direct strip)" 200 "http://127.0.0.1:$PORT/dogecoin"
+MATCH='honesty\|Honesty\|PQ' check "GET /dogecoin/ (trailing slash)" 200 "http://127.0.0.1:$PORT/dogecoin/"
+MATCH=''                check "GET /dogecoinfoo (boundary reject)" 404 "http://127.0.0.1:$PORT/dogecoinfoo"
+MATCH='falcon512-reveal' check "POST /dogecoin/api/estimate" 200 "http://127.0.0.1:$PORT/dogecoin/api/estimate" \
+    -H 'content-type: application/json' -d '{"mode":"falcon512-reveal"}'
 
 # 256 KB body: exceeds client_body_buffer_size, so nginx spools it to a temp
 # file and the module must take its file-read path (not the memory chain).
@@ -151,6 +168,16 @@ else
 fi
 # Control: HEAD against a pure-nginx location (module declines).
 $CURL -s -o /dev/null -I "http://127.0.0.1:$PORT/plain/" || { echo "FAIL: HEAD /plain/ control"; FAIL=$((FAIL + 1)); }
+
+# Bad prefixes must fail config time, not serve surprising paths.
+for BAD in '/dogecoin/' 'dogecoin' '/'; do
+    sed "s|dogecoin_pq_wallet_strip_prefix /dogecoin;|dogecoin_pq_wallet_strip_prefix $BAD;|" "$TMP/nginx.conf" > "$TMP/bad.conf"
+    if nginx -t -c "$TMP/bad.conf" -p "$TMP/" >/dev/null 2>&1; then
+        echo "FAIL: strip_prefix '$BAD' accepted (want config error)"; FAIL=$((FAIL + 1))
+    else
+        echo "ok: strip_prefix '$BAD' rejected at config time"; PASS=$((PASS + 1))
+    fi
+done
 
 # Static asset content-type must survive the nginx response path.
 CSS_TYPE="$($CURL -s -o /dev/null -w '%{content_type}' "http://127.0.0.1:$PORT/css/style.css")"

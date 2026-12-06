@@ -5,7 +5,7 @@
 //! [`crate::bridge`], which this layer feeds with plain bytes.
 //!
 //! Layout: one content-phase handler (declines unless `dogecoin_pq_wallet
-//! on;` is set for the location), four directives, and an in-memory
+//! on;` is set for the location), five directives, and an in-memory
 //! response writer. Error paths log one line to the nginx error log and
 //! answer with a JSON error body, matching the standalone server.
 
@@ -48,6 +48,7 @@ static DOGE_ENABLE: &[u8; 19] = b"dogecoin_pq_wallet\0";
 static DOGE_CONFIG: &[u8; 26] = b"dogecoin_pq_wallet_config\0";
 static DOGE_MAINNET: &[u8; 27] = b"dogecoin_pq_wallet_mainnet\0";
 static DOGE_STATIC: &[u8; 26] = b"dogecoin_pq_wallet_static\0";
+static DOGE_STRIP: &[u8; 32] = b"dogecoin_pq_wallet_strip_prefix\0";
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -124,13 +125,16 @@ unsafe fn conf_args(cf: *mut ngx_conf_t) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Location conf (enable flag only; wallet options are process-global)
+// Location conf (enable flag + strip prefix; other wallet options global)
 // ---------------------------------------------------------------------------
 
-/// Per-location conf: whether this location serves the wallet.
+/// Per-location conf: whether this location serves the wallet, plus the
+/// optional URI prefix stripped before dispatch (`strip_prefix`, null when
+/// unset; pool-allocated at config time, read-only in workers).
 #[repr(C)]
 pub struct LocConf {
     pub enabled: ngx_int_t,
+    pub strip_prefix: *mut c_char,
 }
 
 /// # Safety
@@ -162,6 +166,9 @@ pub unsafe extern "C" fn merge_loc_conf(
         let child = &mut *(child as *mut LocConf);
         if child.enabled == NGX_CONF_UNSET as ngx_int_t {
             child.enabled = parent.enabled;
+        }
+        if child.strip_prefix.is_null() {
+            child.strip_prefix = parent.strip_prefix;
         }
     }
     NGX_CONF_OK
@@ -277,6 +284,44 @@ pub unsafe extern "C" fn set_static_dir(
     }
 }
 
+/// `dogecoin_pq_wallet_strip_prefix <prefix>;` (location context).
+///
+/// Serves the wallet under a sub-path: `/dogecoin/health` dispatches as
+/// `/health`. The prefix must start with `/`, be longer than `/`, and not
+/// end with `/`; anything else is a config error.
+///
+/// # Safety
+///
+/// Standard directive-setter contract: live `cf`, `conf` from
+/// `create_loc_conf`.
+pub unsafe extern "C" fn set_strip_prefix(
+    cf: *mut ngx_conf_t,
+    _cmd: *mut ngx_command_t,
+    conf: *mut c_void,
+) -> *mut c_char {
+    // SAFETY: caller guarantees the contract.
+    unsafe {
+        if conf.is_null() {
+            return NGX_CONF_ERROR;
+        }
+        let args = conf_args(cf);
+        let prefix = match args.get(1) {
+            Some(prefix)
+                if prefix.len() >= 2 && prefix.starts_with('/') && !prefix.ends_with('/') =>
+            {
+                prefix
+            }
+            _ => return NGX_CONF_ERROR,
+        };
+        let stored = pool_bytes((*cf).pool, prefix.as_bytes());
+        if stored.is_null() {
+            return NGX_CONF_ERROR;
+        }
+        (*(conf as *mut LocConf)).strip_prefix = stored as *mut c_char;
+        NGX_CONF_OK
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Content handler
 // ---------------------------------------------------------------------------
@@ -334,10 +379,19 @@ unsafe extern "C" fn content_handler(r: *mut ngx_http_request_t) -> ngx_int_t {
 unsafe extern "C" fn request_body_handler(r: *mut ngx_http_request_t) {
     // SAFETY: nginx guarantees a live post-read request.
     unsafe {
+        // Location prefix for this request (absent = serve at root).
+        // Re-read here: content_handler already authorized via the same conf.
+        let lcf = loc_conf_of_request(r);
+        let prefix_owned = if lcf.is_null() || (*lcf).strip_prefix.is_null() {
+            None
+        } else {
+            Some(std::ffi::CStr::from_ptr((*lcf).strip_prefix).to_string_lossy())
+        };
+        let prefix = prefix_owned.as_deref();
         let (resp, head_only) = match collect_request(r) {
             Ok((method, uri, headers, body)) => {
                 let head_only = method.eq_ignore_ascii_case("HEAD");
-                let resp = bridge::handle_request(&method, &uri, &headers, &body);
+                let resp = bridge::handle_request(&method, &uri, &headers, &body, prefix);
                 (resp, head_only)
             }
             Err(status) => {
@@ -590,8 +644,8 @@ unsafe fn serve_response(
 // Module statics (FFI roots; live-tested through real nginx)
 // ---------------------------------------------------------------------------
 
-/// Directive table (4 directives + null).
-pub static mut DOGE_COMMANDS: [ngx_command_t; 5] = [
+/// Directive table (5 directives + null).
+pub static mut DOGE_COMMANDS: [ngx_command_t; 6] = [
     ngx_command_t {
         name: ngx_str_t {
             len: 18,
@@ -637,6 +691,20 @@ pub static mut DOGE_COMMANDS: [ngx_command_t; 5] = [
         type_: NGX_HTTP_MAIN_CONF as ngx_uint_t | NGX_CONF_TAKE1 as ngx_uint_t,
         set: Some(set_static_dir),
         conf: 0,
+        offset: 0,
+        post: ptr::null_mut(),
+    },
+    ngx_command_t {
+        name: ngx_str_t {
+            len: 31,
+            data: DOGE_STRIP.as_ptr() as *mut u8,
+        },
+        type_: NGX_HTTP_LOC_CONF as ngx_uint_t
+            | NGX_HTTP_LIF_CONF as ngx_uint_t
+            | NGX_CONF_TAKE1 as ngx_uint_t,
+        set: Some(set_strip_prefix),
+        // Same NGX_HTTP_LOC_CONF_OFFSET requirement as `set_enable`.
+        conf: std::mem::offset_of!(ngx_http_conf_ctx_t, loc_conf) as ngx_uint_t,
         offset: 0,
         post: ptr::null_mut(),
     },
