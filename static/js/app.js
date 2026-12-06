@@ -14,11 +14,20 @@ function esc(s) {
 
 function $(id) { return document.getElementById(id); }
 
+// Sub-path deployments (nginx strip_prefix): the server injects
+// <base href="/dogecoin/"> into index.html; API calls resolve against it.
+// Without a base tag this is "" (root serving).
+var BASE = (function () {
+  var b = document.querySelector("base");
+  var href = b ? b.getAttribute("href") : "/";
+  return href.endsWith("/") ? href.slice(0, -1) : href;
+})();
+
 async function api(method, path, body) {
   var headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (S.csrf && method !== "GET") headers["X-CSRF-Token"] = S.csrf;
-  var res = await fetch(path, {
+  var res = await fetch(BASE + path, {
     method: method,
     headers: headers,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -434,7 +443,7 @@ async function loadReceive() {
     var from = Number($("recv-from").value) || 0;
     var d = await api("GET", "/api/wallet/addresses?from=" + from + "&limit=5");
     $("recv-list").innerHTML = (d.addresses || []).map(function (a) {
-      var qr = "/api/qr?text=" + encodeURIComponent(a.address) + "&scale=5";
+      var qr = BASE + "/api/qr?text=" + encodeURIComponent(a.address) + "&scale=5";
       return "<div class='card recv-item'><img src='" + qr + "' width='148' height='148' alt='QR'>" +
         "<div><div class='kv'><dt>index</dt><dd>" + esc(a.index) + "</dd>" +
         "<dt>address</dt><dd>" + esc(a.address) + "</dd>" +
@@ -644,7 +653,7 @@ $("bench-json").addEventListener("click", async function () {
 
 $("bench-csv").addEventListener("click", async function () {
   try {
-    var res = await fetch("/api/benchmark.csv");
+    var res = await fetch(BASE + "/api/benchmark.csv");
     if (!res.ok) throw new Error("HTTP " + res.status);
     download("benchmark.csv", await res.text());
   } catch (e) {

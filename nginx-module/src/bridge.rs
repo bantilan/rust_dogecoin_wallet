@@ -167,6 +167,7 @@ fn build_http_request(
     uri: &str,
     headers: &[(Vec<u8>, Vec<u8>)],
     body: &[u8],
+    wallet_prefix: Option<&str>,
 ) -> Result<Request<Body>, u16> {
     let method = Method::from_bytes(method.as_bytes()).map_err(|_| 400u16)?;
     let uri: Uri = uri.parse().map_err(|_| 400u16)?;
@@ -185,6 +186,13 @@ fn build_http_request(
             (HeaderName::from_bytes(name), HeaderValue::from_bytes(value))
         {
             req.headers_mut().append(name, value);
+        }
+    }
+    // Tells serve_index which prefix was stripped (for the <base> tag).
+    // insert() overwrites any client-spoofed value of the same name.
+    if let Some(prefix) = wallet_prefix {
+        if let Ok(value) = HeaderValue::from_str(prefix) {
+            req.headers_mut().insert("x-wallet-prefix", value);
         }
     }
     Ok(req)
@@ -255,7 +263,7 @@ pub fn handle_request(
         },
         None => uri,
     };
-    let req = match build_http_request(method, uri, headers, body) {
+    let req = match build_http_request(method, uri, headers, body, strip_prefix) {
         Ok(req) => req,
         Err(status) => return WalletResponse::err(status, "bad request"),
     };
@@ -392,6 +400,23 @@ mod tests {
     fn prefixed_boundary_rejects() {
         assert_eq!(404, get_prefixed("/dogecoin", "/dogecoinfoo").status);
         assert_eq!(404, get_prefixed("/dogecoin", "/health").status);
+    }
+
+    #[test]
+    fn prefixed_index_carries_base_tag() {
+        let resp = get_prefixed("/dogecoin", "/dogecoin/");
+        assert_eq!(200, resp.status, "body: {}", body_text(&resp));
+        assert!(
+            body_text(&resp).contains("<base href=\"/dogecoin/\">"),
+            "missing base tag"
+        );
+    }
+
+    #[test]
+    fn unprefixed_index_has_no_base_tag() {
+        let resp = get("/");
+        assert_eq!(200, resp.status);
+        assert!(!body_text(&resp).contains("<base"), "unexpected base tag");
     }
 
     #[test]

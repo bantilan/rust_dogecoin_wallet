@@ -139,6 +139,8 @@ MATCH='"ok"'            check "GET /dogecoin/health (inherited strip)" 200 "http
 MATCH='testnet'         check "GET /dogecoin/api/status (inherited strip)" 200 "http://127.0.0.1:$PORT/dogecoin/api/status"
 MATCH='honesty\|Honesty\|PQ' check "GET /dogecoin (exact hit, direct strip)" 200 "http://127.0.0.1:$PORT/dogecoin"
 MATCH='honesty\|Honesty\|PQ' check "GET /dogecoin/ (trailing slash)" 200 "http://127.0.0.1:$PORT/dogecoin/"
+MATCH='<base href="/dogecoin/">' check "GET /dogecoin/ injects base tag" 200 "http://127.0.0.1:$PORT/dogecoin/"
+MATCH='honesty\|Honesty\|PQ' check "GET /dogecoin/index.html" 200 "http://127.0.0.1:$PORT/dogecoin/index.html"
 MATCH=''                check "GET /dogecoinfoo (boundary reject)" 404 "http://127.0.0.1:$PORT/dogecoinfoo"
 MATCH='falcon512-reveal' check "POST /dogecoin/api/estimate" 200 "http://127.0.0.1:$PORT/dogecoin/api/estimate" \
     -H 'content-type: application/json' -d '{"mode":"falcon512-reveal"}'
@@ -178,6 +180,21 @@ for BAD in '/dogecoin/' 'dogecoin' '/'; do
         echo "ok: strip_prefix '$BAD' rejected at config time"; PASS=$((PASS + 1))
     fi
 done
+
+# Root index must NOT carry a base tag (standalone shape unchanged).
+if $CURL -s "http://127.0.0.1:$PORT/" | grep -q '<base'; then
+    echo "FAIL: GET / unexpectedly contains a base tag"; FAIL=$((FAIL + 1))
+else
+    echo "ok: GET / has no base tag"; PASS=$((PASS + 1))
+fi
+
+# Prefixed CSS resolves (the sub-path asset case).
+CSS_PFX="$TMP/css-prefix"
+if $CURL -s -o "$CSS_PFX" -w '%{http_code}' "http://127.0.0.1:$PORT/dogecoin/css/style.css" | grep -q 200 && [ -s "$CSS_PFX" ]; then
+    echo "ok: GET /dogecoin/css/style.css (HTTP 200, non-empty)"; PASS=$((PASS + 1))
+else
+    echo "FAIL: GET /dogecoin/css/style.css"; FAIL=$((FAIL + 1))
+fi
 
 # Static asset content-type must survive the nginx response path.
 CSS_TYPE="$($CURL -s -o /dev/null -w '%{content_type}' "http://127.0.0.1:$PORT/css/style.css")"

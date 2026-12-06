@@ -20,7 +20,7 @@ pub mod routes;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -171,19 +171,75 @@ fn content_type(name: &str) -> &'static str {
     }
 }
 
-async fn serve_index(axum::extract::State(state): axum::extract::State<ApiState>) -> Response {
+/// Header carrying the stripped URL prefix on sub-path deployments (set by
+/// the nginx module; absent when serving at root or standalone).
+const WALLET_PREFIX_HEADER: &str = "x-wallet-prefix";
+
+/// Validates a wallet URL prefix: `/dogecoin`, never `/`, never a trailing
+/// slash, path-safe characters only. The header is client-spoofable on
+/// direct requests, so anything outside this shape is ignored.
+fn valid_prefix(value: &str) -> bool {
+    value.len() >= 2
+        && value.starts_with('/')
+        && !value.ends_with('/')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+}
+
+/// Reads a validated wallet prefix from the request headers, if present.
+fn wallet_prefix(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(WALLET_PREFIX_HEADER)?
+        .to_str()
+        .ok()
+        .filter(|value| valid_prefix(value))
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Injects `<base href="{prefix}/">` after `<head>` so relative asset URLs
+/// resolve under a sub-path deployment. No prefix (or no `<head>` tag)
+/// serves the file unchanged.
+fn inject_base_tag(html: &[u8], prefix: Option<&str>) -> Vec<u8> {
+    let Some(prefix) = prefix else {
+        return html.to_vec();
+    };
+    let needle = b"<head>";
+    let Some(pos) = find_subslice(html, needle) else {
+        return html.to_vec();
+    };
+    let tag = format!(r#"<base href="{prefix}/">"#);
+    let mut out = Vec::with_capacity(html.len() + tag.len());
+    out.extend_from_slice(&html[..pos + needle.len()]);
+    out.extend_from_slice(tag.as_bytes());
+    out.extend_from_slice(&html[pos + needle.len()..]);
+    out
+}
+
+async fn serve_index(
+    axum::extract::State(state): axum::extract::State<ApiState>,
+    headers: HeaderMap,
+) -> Response {
     match std::fs::read(state.static_dir.join("index.html")) {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .header(header::CACHE_CONTROL, "no-store")
-            .header("X-Content-Type-Options", "nosniff")
-            .header(
-                "Content-Security-Policy",
-                "default-src 'self'; img-src 'self' data:; style-src 'self'",
-            )
-            .body(bytes.into())
-            .expect("response build"),
+        Ok(bytes) => {
+            let body = inject_base_tag(&bytes, wallet_prefix(&headers));
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header("X-Content-Type-Options", "nosniff")
+                .header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; img-src 'self' data:; style-src 'self'",
+                )
+                .body(body.into())
+                .expect("response build")
+        }
         Err(_) => ApiError::not_found("frontend not installed").into_response(),
     }
 }
@@ -292,4 +348,85 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_shapes() {
+        for good in ["/dogecoin", "/a", "/a/b-c_d.e"] {
+            assert!(valid_prefix(good), "{good}");
+        }
+        for bad in [
+            "",
+            "/",
+            "/dogecoin/",
+            "dogecoin",
+            "/dogecoin foo",
+            "/a?b",
+            "/a\"x",
+            "/a<b",
+            "/a\\b",
+        ] {
+            assert!(!valid_prefix(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn base_tag_injection_shapes() {
+        let html = b"<!DOCTYPE html><html><head><title>t</title></head><body>x";
+        let out = inject_base_tag(html, Some("/dogecoin"));
+        assert_eq!(
+            &out,
+            b"<!DOCTYPE html><html><head><base href=\"/dogecoin/\"><title>t</title></head><body>x"
+        );
+        // No prefix: unchanged.
+        assert_eq!(inject_base_tag(html, None), html);
+        // No <head> tag: unchanged.
+        assert_eq!(
+            inject_base_tag(b"<html>no head", Some("/dogecoin")),
+            b"<html>no head"
+        );
+    }
+
+    #[tokio::test]
+    async fn index_serves_base_tag_only_with_valid_prefix() {
+        let state = ApiState::test_state();
+        let body_of = |headers: HeaderMap| {
+            let state = state.clone();
+            async move {
+                let resp = serve_index(axum::extract::State(state), headers).await;
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                String::from_utf8(bytes.to_vec()).unwrap()
+            }
+        };
+        // No header: no base tag (standalone / root serving unchanged).
+        let plain = body_of(HeaderMap::new()).await;
+        assert!(!plain.contains("<base"), "unexpected base tag");
+        assert!(
+            plain.contains("href=\"css/style.css\""),
+            "relative css link"
+        );
+        assert!(plain.contains("src=\"js/app.js\""), "relative js link");
+        // Valid prefix: base tag injected.
+        let mut prefixed = HeaderMap::new();
+        prefixed.insert(WALLET_PREFIX_HEADER, "/dogecoin".parse().unwrap());
+        let body = body_of(prefixed).await;
+        assert!(
+            body.contains("<base href=\"/dogecoin/\">"),
+            "missing base tag"
+        );
+        // Spoofed invalid prefix: ignored, no base tag.
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert(
+            WALLET_PREFIX_HEADER,
+            "/dogecoin/\"> <script>".parse().unwrap(),
+        );
+        let body = body_of(spoofed).await;
+        assert!(!body.contains("<base"), "spoofed base tag leaked");
+    }
 }
