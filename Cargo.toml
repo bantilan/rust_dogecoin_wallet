@@ -1,0 +1,55 @@
+[package]
+name = "dogecoin-pq-wallet"
+version = "0.1.0"
+edition = "2021"
+description = "Experimental Post-Quantum Dogecoin wallet (testnet default) — Rust/Axum/SQLite over libdogecoin FFI"
+license = "MIT"
+build = "build.rs"
+
+[[bin]]
+name = "dogecoin-pq-wallet"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+rusqlite = { version = "0.31", features = ["bundled"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.9"
+zeroize = { version = "1", features = ["derive"] }
+# Stage 2 crypto backends. ECDSA via the rust-bitcoin secp256k1 crate, which
+# wraps bitcoin-core/secp256k1 — the same upstream as libdogecoin's in-tree
+# secp256k1 subtree (RFC 6979 deterministic nonces, SEC1 encodings), so DER /
+# compact signatures verify against dogecoin_ecc_verify_sig. Falcon-512 /
+# ML-DSA-44 / legacy Dilithium2 via pqcrypto (PQClean), the same upstream
+# implementation family liboqs builds on, so key/signature bytes are
+# wire-compatible with libdogecoin's USE_LIBOQS paths. Raccoon-G-44 has no
+# Rust implementation and stays FFI-gated (in-tree libdogecoin src/raccoon_g/).
+secp256k1 = { version = "0.31", features = ["rand", "recovery"] }
+pqcrypto-traits = "0.3"
+pqcrypto-falcon = "0.4"
+pqcrypto-mldsa = "0.1"
+pqcrypto-dilithium = "0.5"
+bs58 = "0.5"
+ripemd = "0.1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"
+# TLS for https chain endpoints (public Core-RPC gateways). rustls with the
+# Mozilla root store bundled via webpki-roots: no system CA config needed and
+# no OpenSSL dependency, keeping builds reproducible.
+rustls = "0.23"
+webpki-roots = "1"
+
+[build-dependencies]
+
+[profile.release]
+strip = true

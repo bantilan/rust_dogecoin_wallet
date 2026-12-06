@@ -1,0 +1,59 @@
+# dogecoin-pq-wallet example configuration.
+# Copy to config.toml and adjust. SAFETY: network defaults to testnet;
+# mainnet requires explicit opt-in (see [network] below).
+
+[network]
+# "testnet" (default) | "regtest" | "mainnet".
+# mainnet additionally requires `mainnet_explicit = true` AND the
+# `--mainnet` CLI flag (or DOGE_MAINNET_CONFIRM=I_UNDERSTAND). Never default.
+network = "testnet"
+mainnet_explicit = false
+
+[server]
+# Stage 1: loopback only. Never 0.0.0.0 for a wallet with keys.
+bind = "127.0.0.1"
+port = 8080
+
+[wallet]
+# SQLite database file. All key material is AEAD-encrypted at rest (Stage 2+).
+db_path = "wallet.db"
+# Fee floors in koinu (integers only — never floats for money).
+# TX_C min 100000 koinu; TX_R 100000 koinu/KB.
+tx_c_min_koinu = 100000
+tx_r_per_kb_koinu = 100000
+carrier_output_koinu = 100000000
+
+[security]
+# Argon2id parameters for passphrase -> KEK derivation (Stage 2+).
+argon2_m_cost_kib = 19456
+argon2_t_cost = 2
+argon2_p_cost = 1
+# Broadcasts always require explicit confirmation; tests must never
+# auto-broadcast on mainnet.
+require_broadcast_confirm = true
+allow_mainnet_broadcast = false
+
+[pqc]
+# Preferred PQ algorithm for new commitments: "falcon512" | "dilithium2" | "raccoong44".
+default_algorithm = "falcon512"
+# Path to libdogecoin checkout built by install.sh (for CLI fallback in later stages).
+# libdogecoin_dir = "/home/user/Projects/DogecoinRustWallet/.deps/libdogecoin"
+
+[blockchain]
+# Backend: "mock" (offline/dev default) | "core-rpc" | "electrum" | "third-party" | "p2p".
+backend = "mock"
+# Dogecoin Core RPC endpoint (http loopback preferred; https also works).
+# Testnet RPC port. Public no-key gateways (verified 2026-12-06, treat data
+# as untrusted): testnet "https://dogecoin-testnet.drpc.org", mainnet
+# "https://dogecoin.drpc.org" (mainnet still needs the dual opt-in above).
+core_rpc_url = "http://127.0.0.1:44555"
+core_rpc_user = "dogecoinrpc"
+# RPC PASSWORD comes from env DOGECOIN_RPC_PASSWORD only — never put it here.
+# Optional third-party REST base URL (explicit opt-in only).
+# third_party_url = "http://127.0.0.1:8080/v1"
+# Electrum server for indexed address lookup (also usable as backend).
+# ssl:// anywhere, or tcp:// loopback only. Mainnet genesis is verified;
+# testnet/regtest have no pinned server, so point at YOUR OWN matching
+# network (a wrong-network server would show wrong balances on testnet).
+# Public mainnet example (verified 2026-12-06, treat data as untrusted):
+# electrum_url = "ssl://dogecoin.stackwallet.com:50022"

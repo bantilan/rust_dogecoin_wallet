@@ -1,0 +1,35 @@
+# --- Sensitive: never commit ---
+# Live wallet database (encrypted seeds) and any sqlite sidecars.
+/wallet.db
+*.db
+*.db-journal
+*.sqlite
+*.sqlite-journal
+# Local config (may name real paths; RPC password must stay in env only).
+/config.toml
+# Encrypted backup envelopes (still sensitive: brute-forceable offline).
+*backup*.json
+backup*.json
+# Exported key material in any form.
+/*.wif
+*.wif
+/*.key
+*.key
+/*.pem
+*.pem
+# Environment files and logs (may contain secrets).
+.env
+*.log
+
+# --- Build artifacts ---
+/target/
+vendor/
+
+# --- Editor / OS ---
+.vscode/
+.idea/
+*~
+.DS_Store
+
+# NOTE: Cargo.lock is intentionally TRACKED (binary crate: reproducible builds).
+# config.toml.example is tracked as the documented template.

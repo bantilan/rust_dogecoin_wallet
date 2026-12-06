@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dogecoin PQ Wallet (experimental)</title>
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<div id="honesty" class="honesty">Loading…</div>
+<header class="topbar">
+  <div class="brand">Ð PQ Wallet <span id="netbadge" class="netbadge">…</span></div>
+  <nav id="nav">
+    <button data-page="dashboard" class="active">Dashboard</button>
+    <button data-page="send">Send</button>
+    <button data-page="receive">Receive</button>
+    <button data-page="pqkeys">PQ Keys</button>
+    <button data-page="explorer">Explorer</button>
+    <button data-page="verify">Verify</button>
+    <button data-page="benchmark">Benchmark</button>
+    <button data-page="sweep">Sweep</button>
+    <button data-page="settings">Settings</button>
+  </nav>
+  <div id="authbox" class="authbox"></div>
+</header>
+<main id="main">
+
+  <section id="page-dashboard" class="page active">
+    <h2>Dashboard</h2>
+    <div class="row"><button id="dash-refresh">Refresh now</button>
+    <button id="dash-syncall">Sync all addresses (Electrum)</button>
+    <span id="dash-updated" class="hint"></span></div>
+    <p class="hint">Funds auto-refresh every 30s while logged in. Sync-all checks receive addresses 0–19 and tracks what it finds.</p>
+    <div id="dash-msg" class="msg"></div>
+    <div id="loginpanel" class="card">
+      <h3>Log in</h3>
+      <label>Wallet <select id="login-wallet"></select></label>
+      <label>Password <input id="login-password" type="password" autocomplete="current-password"></label>
+      <div class="row"><button id="login-btn">Log in</button>
+      <span class="hint">or create:</span>
+      <input id="create-name" placeholder="new wallet name" size="14">
+      <input id="create-password" type="password" placeholder="password" size="14" autocomplete="new-password">
+      <button id="create-btn">Create wallet</button></div>
+      <div id="login-msg" class="msg"></div>
+    </div>
+    <div id="dashcards" class="cards"></div>
+    <div id="dashalgos" class="card"><h3>Algorithms</h3><div id="algos-table"></div></div>
+  </section>
+
+  <section id="page-send" class="page">
+    <h2>Send</h2>
+    <div class="card">
+      <div class="grid">
+        <label>To address <input id="send-to" size="40" placeholder="testnet address (m/n…)"></label>
+        <label>Amount (koinu, integer) <input id="send-amount" inputmode="numeric" placeholder="e.g. 100000000">
+          <span id="send-amount-doge" class="hint"></span></label>
+        <label>Fee (koinu, ≥100000) <input id="send-fee" inputmode="numeric" placeholder="100000">
+          <button id="send-fee-rec" type="button">Use recommended</button>
+          <span id="send-fee-hint" class="hint"></span></label>
+        <label>Change address <input id="send-change" size="40" placeholder="required when inputs exceed amount+fee"></label>
+        <label>PQ algorithm
+          <select id="send-algo">
+            <option value="standard">standard (ECDSA only)</option>
+            <option value="falcon512">falcon512</option>
+            <option value="dilithium2">dilithium2 (ML-DSA-44)</option>
+            <option value="raccoong44">raccoong44 (needs native lib)</option>
+          </select></label>
+        <label>Commitment layer
+          <select id="send-shape">
+            <option value="commit">commitment-only (TX_C)</option>
+            <option value="reveal">full reveal (TX_C + TX_R)</option>
+          </select></label>
+        <label>PQ key <select id="send-pqkey"></select>
+          <button id="send-genkey" type="button">Generate</button></label>
+      </div>
+      <div class="row"><button id="send-preview-btn">Preview</button></div>
+      <div id="send-preview" class="msg"></div>
+    </div>
+    <div class="card">
+      <h3>Build &amp; sign (stores locally, never broadcasts)</h3>
+      <label class="confirm"><input id="send-confirm" type="checkbox"> I confirm this builds the exact transaction previewed above.</label>
+      <div class="row"><button id="send-build-btn">Build &amp; sign</button></div>
+      <div id="send-built" class="msg"></div>
+    </div>
+    <div class="card">
+      <h3>Broadcast (explicit, one tx at a time)</h3>
+      <label class="confirm"><input id="bc-confirm" type="checkbox"> I confirm broadcasting the txid below on <span id="bc-net">testnet</span>. Mainnet additionally needs the server kill-switch.</label>
+      <div class="row"><input id="bc-txid" size="70" placeholder="txid to broadcast">
+      <button id="bc-btn">Broadcast</button></div>
+      <div id="bc-msg" class="msg"></div>
+    </div>
+    <div class="card">
+      <h3>Track a UTXO manually (experimental; chain scans credit these later)</h3>
+      <div class="row">
+        <input id="utxo-txid" size="66" placeholder="txid (64 hex)">
+        <input id="utxo-vout" size="5" placeholder="vout" inputmode="numeric">
+        <input id="utxo-addr" size="36" placeholder="own address">
+        <input id="utxo-value" size="12" placeholder="koinu" inputmode="numeric">
+        <button id="utxo-add-btn">Add UTXO</button>
+      </div>
+      <div id="utxo-msg" class="msg"></div>
+      <div id="utxo-list"></div>
+    </div>
+    <div class="card">
+      <h3>Check an address (Electrum; needs electrum_url in Settings)</h3>
+      <div class="row">
+        <input id="lookup-addr" size="40" placeholder="Dogecoin address">
+        <button id="lookup-btn">Look up</button>
+        <button id="sync-btn">Track in wallet</button>
+      </div>
+      <p class="hint">Look up is read-only for any address. Track imports UTXOs, but only for addresses derived from the logged-in wallet.</p>
+      <div id="lookup-msg" class="msg"></div>
+      <div id="lookup-list"></div>
+    </div>
+  </section>
+
+  <section id="page-receive" class="page">
+    <h2>Receive</h2>
+    <div class="row">
+      <button id="recv-reload">Reload addresses</button>
+      <label>from <input id="recv-from" value="0" size="4" inputmode="numeric"></label>
+    </div>
+    <div id="recv-list"></div>
+    <div class="card">
+      <h3>Selected PQ public key (for the sender's commitment reference)</h3>
+      <label>PQ key <select id="recv-pqkey"></select></label>
+      <div id="recv-pq" class="msg"></div>
+    </div>
+  </section>
+
+  <section id="page-pqkeys" class="page">
+    <h2>PQ Key Manager</h2>
+    <div class="card">
+      <div class="row">
+        <label>Algorithm
+          <select id="pqgen-algo">
+            <option value="falcon512">falcon512</option>
+            <option value="dilithium2">dilithium2 (ML-DSA-44)</option>
+            <option value="raccoong44">raccoong44</option>
+          </select></label>
+        <button id="pqgen-btn">Generate keypair</button>
+      </div>
+      <p class="hint">Secret keys stay in server memory under the key id. Export carries public material only.</p>
+      <div id="pqgen-msg" class="msg"></div>
+    </div>
+    <div class="card"><h3>Session keys</h3><div id="pqkeys-table"></div></div>
+  </section>
+
+  <section id="page-explorer" class="page">
+    <h2>Explorer (local db + provider + pasted raw)</h2>
+    <div class="card">
+      <label>txid <input id="ex-txid" size="70" placeholder="64 hex chars"></label>
+      <label>…or raw hex <input id="ex-raw" size="70" placeholder="paste raw tx hex instead"></label>
+      <label>input-0 spk (enables ECDSA check) <input id="ex-spk0" size="70" placeholder="scriptPubKey hex"></label>
+      <div class="row"><button id="ex-btn">Inspect</button></div>
+      <div id="ex-msg" class="msg"></div>
+    </div>
+    <div id="ex-detail"></div>
+    <div class="card"><h3>Tracked transactions</h3><div id="ex-list"></div></div>
+  </section>
+
+  <section id="page-verify" class="page">
+    <h2>Verify (offline)</h2>
+    <div class="card">
+      <label>TX_C hex <textarea id="vf-txc" rows="4" cols="80"></textarea></label>
+      <label>TX_R hex (full reveal; optional) <textarea id="vf-txr" rows="4" cols="80"></textarea></label>
+      <div class="grid">
+        <label>Algorithm
+          <select id="vf-algo">
+            <option value="falcon512">falcon512</option>
+            <option value="dilithium2">dilithium2</option>
+            <option value="raccoong44">raccoong44</option>
+          </select></label>
+        <label>input-0 spk hex (full reveal) <input id="vf-spk" size="60"></label>
+        <label>carrier total (koinu, full reveal) <input id="vf-carrier" value="0" inputmode="numeric"></label>
+        <label>pq pk hex (commitment-only) <input id="vf-pk" size="60"></label>
+        <label>pq sig hex (commitment-only) <input id="vf-sig" size="60"></label>
+      </div>
+      <div class="row"><button id="vf-btn">Verify</button></div>
+      <div id="vf-result" class="msg"></div>
+      <div id="vf-ladder"></div>
+    </div>
+  </section>
+
+  <section id="page-benchmark" class="page">
+    <h2>Benchmark (real local timings)</h2>
+    <div class="row">
+      <button id="bench-btn">Run benchmark</button>
+      <button id="bench-json">Download JSON</button>
+      <button id="bench-csv">Download CSV</button>
+    </div>
+    <div id="bench-msg" class="msg"></div>
+    <div id="bench-table"></div>
+  </section>
+
+  <section id="page-sweep" class="page">
+    <h2>Sweep a private key</h2>
+    <div class="card">
+      <h3>Source key + destination (your receive addresses)</h3>
+      <div class="grid">
+        <label>Private key <select id="sweep-keyfmt">
+            <option value="wif">WIF</option>
+            <option value="hex">HEX (64 chars)</option>
+          </select>
+          <input id="sweep-key" type="password" size="55" autocomplete="off" placeholder="compressed WIF (Q…/c…)"></label>
+        <label>Sweep to <select id="sweep-to"></select></label>
+        <label>Fee (koinu, ≥100000) <input id="sweep-fee" inputmode="numeric" placeholder="100000">
+          <button id="sweep-fee-rec" type="button">Use recommended</button></label>
+      </div>
+      <p class="hint">The key is used once in server memory and never stored. WIF must be compressed; HEX is always treated as a compressed key. Sweep spends the key's entire balance minus fee — no change.</p>
+      <div class="row"><button id="sweep-preview-btn">Preview</button></div>
+      <div id="sweep-preview" class="msg"></div>
+    </div>
+    <div class="card">
+      <h3>Build &amp; sign (stores locally, never broadcasts)</h3>
+      <label class="confirm"><input id="sweep-confirm" type="checkbox"> I confirm sweeping the exact inputs previewed above.</label>
+      <div class="row"><button id="sweep-build-btn">Build &amp; sign</button></div>
+      <div id="sweep-built" class="msg"></div>
+    </div>
+    <div class="card">
+      <h3>Broadcast (explicit)</h3>
+      <label class="confirm"><input id="sweep-bc-confirm" type="checkbox"> I confirm broadcasting the sweep on <span id="sweep-bc-net">testnet</span>.</label>
+      <div class="row"><button id="sweep-bc-btn">Broadcast sweep</button></div>
+      <div id="sweep-bc-msg" class="msg"></div>
+    </div>
+  </section>
+
+  <section id="page-settings" class="page">
+    <h2>Settings</h2>
+    <div class="card"><h3>Current (sanitized: never contains passwords)</h3><div id="settings-view"></div></div>
+    <div class="card">
+      <h3>Update (allowlisted fields only; network/mainnet gates stay file-edited)</h3>
+      <div class="grid">
+        <label>Backend
+          <select id="set-backend">
+            <option value="mock">mock</option>
+            <option value="core-rpc">core-rpc</option>
+            <option value="electrum">electrum</option>
+            <option value="third-party">third-party</option>
+            <option value="p2p">p2p</option>
+          </select></label>
+        <label>Core RPC URL <input id="set-rpcurl" size="30"></label>
+        <label>Core RPC user <input id="set-rpcuser" size="20"></label>
+        <label>Third-party URL (empty clears) <input id="set-tpurl" size="30"></label>
+        <label>Electrum URL, ssl://host:port (empty clears) <input id="set-elurl" size="30" placeholder="ssl://dogecoin.stackwallet.com:50022"></label>
+        <label>TX_C min (koinu) <input id="set-txc" inputmode="numeric"></label>
+        <label>TX_R per-KB (koinu) <input id="set-txr" inputmode="numeric"></label>
+        <label>Carrier output (koinu) <input id="set-carrier" inputmode="numeric"></label>
+        <label>Default PQ algorithm
+          <select id="set-algo">
+            <option value="falcon512">falcon512</option>
+            <option value="dilithium2">dilithium2</option>
+            <option value="raccoong44">raccoong44</option>
+          </select></label>
+      </div>
+      <div class="row"><button id="set-save">Save settings</button></div>
+      <div id="set-msg" class="msg"></div>
+    </div>
+    <div class="card">
+      <h3>Backup (encrypted envelope)</h3>
+      <label>Envelope password <input id="bk-pw" type="password" autocomplete="new-password"></label>
+      <div class="row"><button id="bk-export">Export backup (download JSON)</button></div>
+      <div class="row"><input id="bk-file" type="file" accept="application/json">
+      <button id="bk-import">Import backup</button></div>
+      <p class="hint">Envelope password SHOULD differ from wallet passwords.</p>
+      <div id="bk-msg" class="msg"></div>
+    </div>
+  </section>
+
+</main>
+<footer class="footer">Experimental software. Testnet default. Secrets never leave the server.</footer>
+<script src="/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,889 @@
+/* Dogecoin PQ Wallet frontend (vanilla JS, no dependencies).
+ * Session cookie is HttpOnly; the CSRF token lives only in this module's
+ * memory and is sent as X-CSRF-Token on mutating calls. */
+(function () {
+"use strict";
+
+var S = { csrf: null, wallet: null, network: "testnet", pqKeys: [], bench: null, status: null };
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+  });
+}
+
+function $(id) { return document.getElementById(id); }
+
+async function api(method, path, body) {
+  var headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (S.csrf && method !== "GET") headers["X-CSRF-Token"] = S.csrf;
+  var res = await fetch(path, {
+    method: method,
+    headers: headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  var text = await res.text();
+  var data;
+  try { data = JSON.parse(text); } catch (e) { data = { error: text }; }
+  if (!res.ok) throw new Error((data && data.error) || ("HTTP " + res.status));
+  return data;
+}
+
+function setMsg(id, html, cls) {
+  var el = $(id);
+  el.className = "msg" + (cls ? " " + cls : "");
+  el.innerHTML = html;
+}
+
+function koinuToDoge(k) {
+  if (k == null || isNaN(Number(k))) return "";
+  return (Number(k) / 100000000).toFixed(8) + " DOGE";
+}
+
+// --- nav -----------------------------------------------------------------
+document.querySelectorAll("#nav button").forEach(function (b) {
+  b.addEventListener("click", function () {
+    document.querySelectorAll("#nav button").forEach(function (x) { x.classList.remove("active"); });
+    b.classList.add("active");
+    document.querySelectorAll(".page").forEach(function (p) { p.classList.remove("active"); });
+    $("page-" + b.dataset.page).classList.add("active");
+    if (b.dataset.page === "send") refreshFeeHint();
+    if (b.dataset.page === "sweep") loadSweepAddrs();
+    if (b.dataset.page === "receive") loadReceive();
+    if (b.dataset.page === "pqkeys") loadPqKeys();
+    if (b.dataset.page === "explorer") loadTxList();
+    if (b.dataset.page === "settings") loadSettings();
+    if (b.dataset.page === "dashboard") loadDashboard();
+  });
+});
+
+// --- boot ----------------------------------------------------------------
+async function boot() {
+  try {
+    S.status = await api("GET", "/api/status");
+    $("honesty").textContent = S.status.honesty || "";
+    S.network = S.status.network || "testnet";
+    var badge = $("netbadge");
+    badge.textContent = S.network;
+    badge.classList.toggle("mainnet", S.network === "mainnet");
+    $("bc-net").textContent = S.network;
+    $("sweep-bc-net").textContent = S.network;
+    // Recipient hint follows the active network (validation is server-side).
+    $("send-to").placeholder = S.network === "mainnet" ? "mainnet address (D…)" :
+      S.network === "regtest" ? "regtest address" : "testnet address (m/n…)";
+  } catch (e) {
+    $("honesty").textContent = "Cannot reach the wallet server: " + e.message;
+    return;
+  }
+  try {
+    var st = await api("GET", "/api/auth/status");
+    if (st.logged_in) {
+      S.wallet = st.wallet;
+      S.csrf = st.csrf_token || null;
+    }
+  } catch (e) { /* logged out */ }
+  renderAuth();
+  await refreshWalletList();
+  loadDashboard();
+  loadAlgos();
+  if (S.wallet) { refreshPqSelects(); loadUtxos(); }
+}
+
+function renderAuth() {
+  var box = $("authbox");
+  if (S.wallet) {
+    box.innerHTML = "wallet <b>" + esc(S.wallet) + "</b> <button id='logout-btn'>Log out</button>";
+    $("logout-btn").addEventListener("click", async function () {
+      try { await api("POST", "/api/auth/logout"); } catch (e) {}
+      S.wallet = null; S.csrf = null; S.pqKeys = [];
+      renderAuth();
+      $("loginpanel").style.display = "";
+      loadDashboard();
+    });
+    $("loginpanel").style.display = "none";
+  } else {
+    box.textContent = "not logged in";
+    $("loginpanel").style.display = "";
+  }
+}
+
+async function refreshWalletList() {
+  try {
+    var d = await api("GET", "/api/wallet/list");
+    var sel = $("login-wallet");
+    sel.innerHTML = "";
+    (d.wallets || []).forEach(function (w) {
+      var o = document.createElement("option");
+      o.value = w; o.textContent = w;
+      sel.appendChild(o);
+    });
+  } catch (e) { /* server down; boot already reported */ }
+}
+
+$("login-btn").addEventListener("click", async function () {
+  setMsg("login-msg", "Logging in…");
+  try {
+    var d = await api("POST", "/api/auth/login", {
+      wallet: $("login-wallet").value,
+      password: $("login-password").value,
+    });
+    $("login-password").value = "";
+    S.wallet = d.wallet;
+    S.csrf = d.csrf_token;
+    renderAuth();
+    setMsg("login-msg", "Logged in as " + esc(d.wallet) + ".", "ok");
+    loadDashboard();
+    refreshPqSelects();
+    loadUtxos();
+  } catch (e) {
+    setMsg("login-msg", "Login failed: " + esc(e.message), "bad");
+  }
+});
+
+$("create-btn").addEventListener("click", async function () {
+  setMsg("login-msg", "Creating…");
+  try {
+    var d = await api("POST", "/api/wallet/create", {
+      name: $("create-name").value.trim(),
+      password: $("create-password").value,
+    });
+    $("create-password").value = "";
+    setMsg("login-msg", "Created wallet '" + esc(d.name) + "', address0 " + esc(d.address0) + ". Now log in.", "ok");
+    await refreshWalletList();
+    $("login-wallet").value = d.name;
+  } catch (e) {
+    setMsg("login-msg", "Create failed: " + esc(e.message), "bad");
+  }
+});
+
+// --- dashboard -------------------------------------------------------------
+async function loadDashboard() {
+  var cards = $("dashcards");
+  if (!S.wallet) {
+    cards.innerHTML = "<div class='card'><p class='hint'>Log in to see balances and chain state.</p></div>";
+    return;
+  }
+  try {
+    var d = await api("GET", "/api/dashboard");
+    var recent = (d.recent_txs || []).map(function (t) {
+      return "<div><span class='mono'>" + esc(t.txid.slice(0, 16)) + "…</span> " + esc(t.mode) +
+        " (" + esc(t.confirmations) + " conf)</div>";
+    }).join("") || "<span class='hint'>none yet</span>";
+    cards.innerHTML =
+      "<div class='card'><h3>Network</h3><div class='kv'><dt>network</dt><dd>" + esc(d.network) +
+      "</dd><dt>backend</dt><dd>" + esc(d.backend) + "</dd><dt>height</dt><dd>" +
+      esc(d.height == null ? "—" : d.height) + "</dd></div><p class='hint'>" + esc(d.height_note || "") + "</p></div>" +
+      "<div class='card'><h3>Funds (tracked)</h3><div class='kv'><dt>balance</dt><dd>" +
+      esc(d.balance_koinu) + " koinu (" + esc(koinuToDoge(d.balance_koinu)) + ")</dd><dt>utxos</dt><dd>" +
+      esc(d.utxo_count) + "</dd><dt>txs</dt><dd>" + esc(d.tx_count) + "</dd></div></div>" +
+      "<div class='card'><h3>Recent txs</h3>" + recent + "</div>";
+    $("dash-updated").textContent = "Updated " + new Date().toLocaleTimeString();
+  } catch (e) {
+    cards.innerHTML = "<div class='card bad'>Dashboard failed: " + esc(e.message) + "</div>";
+  }
+}
+
+$("dash-refresh").addEventListener("click", loadDashboard);
+
+$("dash-syncall").addEventListener("click", async function () {
+  setMsg("dash-msg", "Syncing receive addresses via Electrum…");
+  try {
+    var d = await api("POST", "/api/utxo/sync-all", {});
+    setMsg("dash-msg", "Checked " + esc(d.checked) + " address(es): " +
+      esc(d.funded_addresses) + " funded, " + esc(d.synced_utxos) + " UTXO(s), total " +
+      esc(d.tracked_total_koinu) + " koinu" +
+      (d.stopped_early_gap_limit ? " (stopped at gap limit)" : "") + ".", "ok");
+    loadDashboard();
+    loadUtxos();
+  } catch (e) {
+    setMsg("dash-msg", "Sync-all failed: " + esc(e.message), "bad");
+  }
+});
+
+// Auto-refresh the dashboard every 30s while logged in and visible.
+setInterval(function () {
+  if (S.wallet && $("page-dashboard").classList.contains("active")) loadDashboard();
+}, 30000);
+
+async function loadAlgos() {
+  try {
+    var d = await api("GET", "/api/algos");
+    var rows = (d.algorithms || []).map(function (a) {
+      return "<tr><td>" + esc(a.name) + "</td><td class='mono'>" + esc(a.backend) + "</td><td>" +
+        (a.available ? "<span class='ok'>yes</span>" : "<span class='bad'>no</span>") + "</td><td>" +
+        esc(a.pk_len) + " / " + esc(a.sk_len) + " / " +
+        (a.sig_exact == null ? "≤" + esc(a.sig_max) : esc(a.sig_exact)) + "</td><td class='mono'>" +
+        esc(a.commit_tag || "—") + "</td><td>" + esc(a.parts == null ? "—" : a.parts) +
+        "</td></tr>";
+    }).join("");
+    $("algos-table").innerHTML = "<table><tr><th>algo</th><th>backend</th><th>available</th>" +
+      "<th>pk / sk / sig bytes</th><th>commit tag</th><th>parts</th></tr>" + rows + "</table>";
+  } catch (e) {
+    $("algos-table").innerHTML = "<span class='bad'>" + esc(e.message) + "</span>";
+  }
+}
+
+// --- send ------------------------------------------------------------------
+function sendMode() {
+  var algo = $("send-algo").value;
+  if (algo === "standard") return "standard";
+  return algo + "-" + $("send-shape").value;
+}
+
+$("send-amount").addEventListener("input", function () {
+  $("send-amount-doge").textContent = "= " + koinuToDoge($("send-amount").value);
+});
+
+// Recommended TX_C fee for the selected mode (live floor from /api/estimate,
+// plus reveal/carrier context for *-reveal modes). Silent on failure.
+async function refreshFeeHint() {
+  try {
+    var e = await api("POST", "/api/estimate", { mode: sendMode() });
+    S.recFee = e.tx_c_fee_floor_koinu;
+    var t = "Recommended TX_C fee: " + e.tx_c_fee_floor_koinu + " koinu";
+    if (e.tx_r_fee_max_koinu > 0) {
+      t += "; reveal later adds TX_R ≈ " + e.tx_r_fee_min_koinu + "–" +
+        e.tx_r_fee_max_koinu + " koinu + carriers " + e.carrier_total_min_koinu +
+        "–" + e.carrier_total_max_koinu + " koinu";
+    }
+    $("send-fee-hint").textContent = t;
+  } catch (err) { /* server unreachable; leave hint blank */ }
+}
+
+$("send-fee-rec").addEventListener("click", async function () {
+  await refreshFeeHint();
+  if (S.recFee != null) $("send-fee").value = S.recFee;
+});
+
+["send-algo", "send-shape"].forEach(function (id) {
+  $(id).addEventListener("change", refreshFeeHint);
+});
+
+async function refreshPqSelects() {
+  if (!S.wallet) return;
+  try {
+    var d = await api("GET", "/api/pq/keys");
+    S.pqKeys = d.keys || [];
+  } catch (e) { S.pqKeys = []; }
+  ["send-pqkey", "recv-pqkey"].forEach(function (id) {
+    var sel = $(id);
+    if (!sel) return;
+    var cur = sel.value;
+    sel.innerHTML = "";
+    S.pqKeys.forEach(function (k) {
+      var o = document.createElement("option");
+      o.value = k.id;
+      o.textContent = k.id + " (" + k.algorithm + ", fp " + k.fingerprint.slice(0, 12) + "…)";
+      sel.appendChild(o);
+    });
+    if (cur) sel.value = cur;
+  });
+}
+
+$("send-genkey").addEventListener("click", async function () {
+  var algo = $("send-algo").value;
+  if (algo === "standard") { setMsg("send-preview", "Standard mode needs no PQ key.", ""); return; }
+  try {
+    var k = await api("POST", "/api/pq/keygen", { algorithm: algo });
+    await refreshPqSelects();
+    $("send-pqkey").value = k.id;
+    setMsg("send-preview", "Generated " + esc(k.id) + " (" + esc(k.algorithm) +
+      ", pk " + esc(k.pk_len) + "B). Secret stays server-side.", "ok");
+  } catch (e) {
+    setMsg("send-preview", "Keygen failed: " + esc(e.message), "bad");
+  }
+});
+
+function collectSend() {
+  return {
+    to: $("send-to").value.trim(),
+    amount_koinu: Number($("send-amount").value),
+    fee_koinu: $("send-fee").value.trim() === "" ? null : Number($("send-fee").value),
+    change: $("send-change").value.trim() === "" ? null : $("send-change").value.trim(),
+    mode: sendMode(),
+    pq_key_id: $("send-pqkey").value || null,
+  };
+}
+
+$("send-preview-btn").addEventListener("click", async function () {
+  setMsg("send-preview", "Estimating…");
+  try {
+    var req = collectSend();
+    var d = await api("POST", "/api/send/preview", req);
+    var ins = d.selection.inputs.map(function (i) {
+      return "<div class='mono'>" + esc(i.outpoint) + " = " + esc(i.value_koinu) + " koinu</div>";
+    }).join("");
+    var e = d.estimate;
+    setMsg("send-preview",
+      "<b>mode</b> " + esc(d.mode) + " (available: " + esc(d.available) + ")<br>" +
+      "<b>inputs</b> total " + esc(d.selection.total_koinu) + " koinu<br>" + ins +
+      "<b>to</b> " + esc(d.to) + " = " + esc(d.amount_koinu) + " koinu<br>" +
+      "<b>change</b> " + esc(d.change_koinu) + " koinu, <b>fee</b> " + esc(d.fee_koinu) + " koinu<br>" +
+      "<b>carrier reserve (max)</b> " + esc(d.carrier_reserve_max_koinu) + " koinu<br>" +
+      "<b>parts</b> " + esc(e.parts_min) + "–" + esc(e.parts_max) +
+      ", <b>TX_R fee est</b> " + esc(e.tx_r_fee_min_koinu) + "–" + esc(e.tx_r_fee_max_koinu) + " koinu<br>" +
+      "<b>unsigned template id</b> <span class='mono'>" + esc(d.unsigned_template_id) + "</span> (NOT final)<br>" +
+      "<b>warnings</b>: " + esc((d.warnings || []).join(" | ")), "");
+  } catch (e) {
+    setMsg("send-preview", "Preview failed: " + esc(e.message), "bad");
+  }
+});
+
+$("send-build-btn").addEventListener("click", async function () {
+  if (!$("send-confirm").checked) {
+    setMsg("send-built", "Tick the confirmation checkbox first.", "bad");
+    return;
+  }
+  setMsg("send-built", "Building & signing…");
+  try {
+    var req = collectSend();
+    if (req.fee_koinu == null) delete req.fee_koinu;
+    if (!req.change) delete req.change;
+    if (req.mode === "standard") delete req.pq_key_id;
+    var d = await api("POST", "/api/send/build", req);
+    var html = "<b class='ok'>Built " + esc(d.mode) + " (NOT broadcast).</b><br>" +
+      "<b>TX_C</b> <span class='mono'>" + esc(d.txc_txid) + "</span><br>" +
+      "<span class='mono'>" + esc((d.txc_hex || "").slice(0, 120)) + "…</span>";
+    if (d.reveal) {
+      html += "<br><b>TX_R</b> <span class='mono'>" + esc(d.reveal.txr_txid) + "</span>" +
+        " (fee " + esc(d.reveal.fee_koinu) + " koinu)";
+    }
+    if (d.commitment_hex) {
+      html += "<br><b>commitment</b> <span class='mono'>" + esc(d.commitment_hex) + "</span>" +
+        " (" + esc(d.algorithm) + ", pk " + esc(d.pk_len) + "B, sig " + esc(d.sig_len) + "B, " +
+        esc(d.parts) + " part(s))";
+    }
+    html += "<br><span class='hint'>" + esc(d.broadcast.hint) + "</span>";
+    setMsg("send-built", html, "");
+    $("bc-txid").value = d.txc_txid; // convenience; TX_R broadcast separately
+    loadDashboard();
+  } catch (e) {
+    setMsg("send-built", "Build failed: " + esc(e.message), "bad");
+  }
+});
+
+$("bc-btn").addEventListener("click", async function () {
+  if (!$("bc-confirm").checked) {
+    setMsg("bc-msg", "Tick the broadcast confirmation first.", "bad");
+    return;
+  }
+  setMsg("bc-msg", "Broadcasting…");
+  try {
+    var d = await api("POST", "/api/send/broadcast", { txid: $("bc-txid").value.trim(), confirm: true });
+    setMsg("bc-msg", "Broadcast accepted: <span class='mono'>" + esc(d.txid) + "</span> (" +
+      esc(d.backend) + "). " + esc(d.note), "ok");
+  } catch (e) {
+    setMsg("bc-msg", "Broadcast refused/failed: " + esc(e.message), "bad");
+  }
+});
+
+$("utxo-add-btn").addEventListener("click", async function () {
+  setMsg("utxo-msg", "Adding…");
+  try {
+    await api("POST", "/api/utxo/add", {
+      txid: $("utxo-txid").value.trim(),
+      vout: Number($("utxo-vout").value),
+      address: $("utxo-addr").value.trim(),
+      value_koinu: Number($("utxo-value").value),
+    });
+    setMsg("utxo-msg", "UTXO tracked.", "ok");
+    loadUtxos();
+    loadDashboard();
+  } catch (e) {
+    setMsg("utxo-msg", "Add failed: " + esc(e.message), "bad");
+  }
+});
+
+async function loadUtxos() {
+  if (!S.wallet) return;
+  try {
+    var d = await api("GET", "/api/utxo/list");
+    var rows = (d.utxos || []).map(function (u) {
+      return "<tr><td class='mono'>" + esc(u.txid.slice(0, 16)) + "…:" + esc(u.vout) +
+        "</td><td class='mono'>" + esc(u.address) + "</td><td>" + esc(u.value_koinu) +
+        "</td><td><button data-txid='" + esc(u.txid) + "' data-vout='" + esc(u.vout) +
+        "' class='utxo-rm'>remove</button></td></tr>";
+    }).join("");
+    $("utxo-list").innerHTML = "<table><tr><th>outpoint</th><th>address</th><th>koinu</th><th></th></tr>" +
+      rows + "</table>";
+    document.querySelectorAll(".utxo-rm").forEach(function (b) {
+      b.addEventListener("click", async function () {
+        try {
+          await api("POST", "/api/utxo/remove", { txid: b.dataset.txid, vout: Number(b.dataset.vout) });
+          loadUtxos();
+          loadDashboard();
+        } catch (e) {
+          setMsg("utxo-msg", "Remove failed: " + esc(e.message), "bad");
+        }
+      });
+    });
+  } catch (e) {
+    $("utxo-list").innerHTML = "<span class='bad'>" + esc(e.message) + "</span>";
+  }
+}
+
+// --- receive ---------------------------------------------------------------
+async function loadReceive() {
+  await refreshPqSelects();
+  if (!S.wallet) {
+    $("recv-list").innerHTML = "<p class='hint'>Log in first.</p>";
+    return;
+  }
+  try {
+    var from = Number($("recv-from").value) || 0;
+    var d = await api("GET", "/api/wallet/addresses?from=" + from + "&limit=5");
+    $("recv-list").innerHTML = (d.addresses || []).map(function (a) {
+      var qr = "/api/qr?text=" + encodeURIComponent(a.address) + "&scale=5";
+      return "<div class='card recv-item'><img src='" + qr + "' width='148' height='148' alt='QR'>" +
+        "<div><div class='kv'><dt>index</dt><dd>" + esc(a.index) + "</dd>" +
+        "<dt>address</dt><dd>" + esc(a.address) + "</dd>" +
+        "<dt>pubkey</dt><dd>" + esc(a.pubkey_compressed) + "</dd></div>" +
+        "<button data-addr='" + esc(a.address) + "' class='copy-btn'>Copy address</button></div></div>";
+    }).join("");
+    document.querySelectorAll(".copy-btn").forEach(function (b) {
+      b.addEventListener("click", function () {
+        if (navigator.clipboard) navigator.clipboard.writeText(b.dataset.addr);
+      });
+    });
+  } catch (e) {
+    $("recv-list").innerHTML = "<span class='bad'>" + esc(e.message) + "</span>";
+  }
+}
+
+$("recv-reload").addEventListener("click", loadReceive);
+
+$("recv-pqkey").addEventListener("change", async function () {
+  var id = $("recv-pqkey").value;
+  if (!id) { setMsg("recv-pq", ""); return; }
+  try {
+    var k = S.pqKeys.filter(function (x) { return x.id === id; })[0] || {};
+    setMsg("recv-pq", "fingerprint <span class='mono'>" + esc(k.fingerprint) + "</span><br>" +
+      "pk prefix <span class='mono'>" + esc(k.pk_prefix) + "…</span> (" + esc(k.pk_len) + " bytes)");
+  } catch (e) {
+    setMsg("recv-pq", esc(e.message), "bad");
+  }
+});
+
+// --- pq keys ---------------------------------------------------------------
+async function loadPqKeys() {
+  if (!S.wallet) {
+    $("pqkeys-table").innerHTML = "<p class='hint'>Log in first.</p>";
+    return;
+  }
+  try {
+    var d = await api("GET", "/api/pq/keys");
+    S.pqKeys = d.keys || [];
+    var rows = S.pqKeys.map(function (k) {
+      return "<tr><td class='mono'>" + esc(k.id) + "</td><td>" + esc(k.algorithm) +
+        "</td><td>" + esc(k.pk_len) + " / " + esc(k.sk_len) + " / " +
+        (k.sig_exact == null ? "≤" + esc(k.sig_max) : esc(k.sig_exact)) + "</td><td class='mono'>" +
+        esc(k.pk_prefix) + "…</td><td class='mono'>" + esc(k.fingerprint.slice(0, 24)) +
+        "…</td><td><button data-id='" + esc(k.id) + "' class='pq-export'>Export public</button></td></tr>";
+    }).join("");
+    $("pqkeys-table").innerHTML = "<table><tr><th>id</th><th>algo</th><th>pk/sk/sig</th>" +
+      "<th>pk prefix</th><th>fingerprint</th><th></th></tr>" + rows + "</table>";
+    document.querySelectorAll(".pq-export").forEach(function (b) {
+      b.addEventListener("click", async function () {
+        try {
+          var data = await api("GET", "/api/pq/export?id=" + encodeURIComponent(b.dataset.id));
+          download("pqkey-" + b.dataset.id + ".json", JSON.stringify(data, null, 2));
+        } catch (e) {
+          setMsg("pqgen-msg", "Export failed: " + esc(e.message), "bad");
+        }
+      });
+    });
+    refreshPqSelects();
+  } catch (e) {
+    $("pqkeys-table").innerHTML = "<span class='bad'>" + esc(e.message) + "</span>";
+  }
+}
+
+$("pqgen-btn").addEventListener("click", async function () {
+  setMsg("pqgen-msg", "Generating…");
+  try {
+    var k = await api("POST", "/api/pq/keygen", { algorithm: $("pqgen-algo").value });
+    setMsg("pqgen-msg", "Generated " + esc(k.id) + " (" + esc(k.algorithm) + ").", "ok");
+    loadPqKeys();
+  } catch (e) {
+    setMsg("pqgen-msg", "Keygen failed: " + esc(e.message), "bad");
+  }
+});
+
+// --- explorer ----------------------------------------------------------------
+function txLink(txid) {
+  return "<span class='mono'>" + esc(txid) + "</span>";
+}
+
+$("ex-btn").addEventListener("click", async function () {
+  setMsg("ex-msg", "Loading…");
+  $("ex-detail").innerHTML = "";
+  try {
+    var q = "?";
+    if ($("ex-raw").value.trim()) q += "raw=" + encodeURIComponent($("ex-raw").value.trim()) + "&";
+    if ($("ex-spk0").value.trim()) q += "spk0=" + encodeURIComponent($("ex-spk0").value.trim());
+    var txid = $("ex-txid").value.trim() || "pasted";
+    var d = await api("GET", "/api/tx/" + encodeURIComponent(txid) + q);
+    setMsg("ex-msg", "");
+    var ins = (d.inputs || []).map(function (i) {
+      var extra = "";
+      if (i.carrier) extra = " <span class='mono'>" + esc(i.carrier.tag8) + " part " +
+        esc(i.carrier.index + 1) + "/" + esc(i.carrier.total) + "</span>";
+      return "<tr><td>" + esc(i.n) + "</td><td class='mono'>" + esc(i.prev_txid.slice(0, 16)) +
+        "…:" + esc(i.vout) + "</td><td>" + esc(i.kind) + extra + "</td><td>" + esc(i.ecdsa) + "</td></tr>";
+    }).join("");
+    var outs = (d.outputs || []).map(function (o) {
+      var s = o.script || {};
+      var desc = esc(s.kind);
+      if (s.address) desc += " <span class='mono'>" + esc(s.address) + "</span>";
+      if (s.commit_hex) desc += " <span class='mono'>" + esc(s.algorithm) + ":" + esc(s.commit_hex.slice(0, 16)) + "…</span>";
+      return "<tr><td>" + esc(o.n) + "</td><td>" + esc(o.value_koinu) + "</td><td>" + desc + "</td></tr>";
+    }).join("");
+    var rev = d.reveal ? ("<div class='kv'><dt>reveal</dt><dd>" + esc(JSON.stringify(d.reveal)) + "</dd></div>") : "";
+    var op = d.opreturn ? ("<div class='kv'><dt>OP_RETURN</dt><dd>" + esc(d.opreturn.algorithm) +
+      " " + esc(d.opreturn.commit_hex) + "</dd></div>") : "<p class='hint'>no PQ OP_RETURN</p>";
+    $("ex-detail").innerHTML = "<div class='card'><h3>" + txLink(d.txid) + "</h3>" +
+      "<div class='kv'><dt>source</dt><dd>" + esc(d.source) + "</dd><dt>size</dt><dd>" +
+      esc(d.size_bytes) + " bytes</dd><dt>carriers</dt><dd>" + esc(d.carriers.count) +
+      " (" + esc(d.carriers.total_koinu) + " koinu)</dd><dt>tracked</dt><dd>" +
+      esc(d.local.tracked ? (d.local.mode + ", " + d.local.confirmations + " conf") : "no") +
+      "</dd></div>" + op + rev +
+      "<h4>Inputs</h4><table><tr><th>#</th><th>prev</th><th>kind</th><th>ecdsa</th></tr>" + ins + "</table>" +
+      "<h4>Outputs</h4><table><tr><th>#</th><th>koinu</th><th>script</th></tr>" + outs + "</table></div>";
+  } catch (e) {
+    setMsg("ex-msg", "Inspect failed: " + esc(e.message), "bad");
+  }
+});
+
+async function loadTxList() {
+  try {
+    var d = await api("GET", "/api/tx/list?limit=20");
+    var rows = (d.txs || []).map(function (t) {
+      return "<tr><td><a href='#' data-txid='" + esc(t.txid) + "' class='tx-open mono'>" +
+        esc(t.txid.slice(0, 24)) + "…</a></td><td>" + esc(t.mode) + "</td><td>" +
+        esc(t.confirmations) + "</td></tr>";
+    }).join("");
+    $("ex-list").innerHTML = "<table><tr><th>txid</th><th>mode</th><th>conf</th></tr>" + rows + "</table>";
+    document.querySelectorAll(".tx-open").forEach(function (a) {
+      a.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        $("ex-txid").value = a.dataset.txid;
+        $("ex-btn").click();
+      });
+    });
+  } catch (e) {
+    $("ex-list").innerHTML = "<span class='bad'>" + esc(e.message) + "</span>";
+  }
+}
+
+// --- verify ------------------------------------------------------------------
+$("vf-btn").addEventListener("click", async function () {
+  setMsg("vf-result", "Verifying…");
+  $("vf-ladder").innerHTML = "";
+  try {
+    var body = { txc_hex: $("vf-txc").value.trim(), algorithm: $("vf-algo").value };
+    if ($("vf-txr").value.trim()) {
+      body.txr_hex = $("vf-txr").value.trim();
+      body.spk_hex = $("vf-spk").value.trim();
+      body.carrier_total_koinu = Number($("vf-carrier").value) || 0;
+    } else {
+      body.pk_hex = $("vf-pk").value.trim();
+      body.sig_hex = $("vf-sig").value.trim();
+    }
+    var d = await api("POST", "/api/verify", body);
+    setMsg("vf-result", "<b class='" + (d.success ? "ok" : "bad") + "'>" + esc(d.status) +
+      "</b> (code " + esc(d.code) + ")<br>" + esc(d.detail) +
+      (d.sighash_hex ? "<br>sighash <span class='mono'>" + esc(d.sighash_hex) + "</span>" : ""), "");
+    $("vf-ladder").innerHTML = "<div class='ladder'>" + (d.statuses || []).map(function (s) {
+      return "<span class='" + (s.current ? "current" : "") + (s.success ? " success" : "") +
+        "'>" + esc(s.code) + ":" + esc(s.name) + "</span>";
+    }).join("") + "</div>";
+  } catch (e) {
+    setMsg("vf-result", "Verify failed: " + esc(e.message), "bad");
+  }
+});
+
+// --- benchmark -----------------------------------------------------------------
+$("bench-btn").addEventListener("click", async function () {
+  setMsg("bench-msg", "Running (real timings, may take ~30s for PQ keygen)…");
+  try {
+    var d = await api("GET", "/api/benchmark");
+    S.bench = d.samples || [];
+    var rows = S.bench.map(function (s) {
+      return "<tr><td>" + esc(s.algorithm) + "</td><td>" + esc(s.op) + "</td><td>" +
+        esc(s.iters) + "</td><td>" + esc(Number(s.total_ms).toFixed(2)) + "</td><td>" +
+        esc(Number(s.avg_us).toFixed(1)) + "</td><td>" +
+        (s.available ? "<span class='ok'>measured</span>" : esc(s.note)) + "</td></tr>";
+    }).join("");
+    $("bench-table").innerHTML = "<table><tr><th>algo</th><th>op</th><th>iters</th>" +
+      "<th>total ms</th><th>avg µs</th><th>status</th></tr>" + rows + "</table>";
+    setMsg("bench-msg", "Done: " + S.bench.length + " samples.", "ok");
+  } catch (e) {
+    setMsg("bench-msg", "Benchmark failed: " + esc(e.message), "bad");
+  }
+});
+
+function download(name, text) {
+  var blob = new Blob([text], { type: "application/json" });
+  var a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+$("bench-json").addEventListener("click", async function () {
+  try {
+    var d = await api("GET", "/api/benchmark");
+    download("benchmark.json", JSON.stringify(d, null, 2));
+  } catch (e) {
+    setMsg("bench-msg", "Download failed: " + esc(e.message), "bad");
+  }
+});
+
+$("bench-csv").addEventListener("click", async function () {
+  try {
+    var res = await fetch("/api/benchmark.csv");
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    download("benchmark.csv", await res.text());
+  } catch (e) {
+    setMsg("bench-msg", "Download failed: " + esc(e.message), "bad");
+  }
+});
+
+// --- settings ------------------------------------------------------------------
+async function loadSettings() {
+  if (!S.wallet) {
+    $("settings-view").innerHTML = "<p class='hint'>Log in first.</p>";
+    return;
+  }
+  try {
+    var d = await api("GET", "/api/settings");
+    var rows = [["network", d.network], ["mainnet_explicit", d.mainnet_explicit],
+      ["bind/port", d.bind + ":" + d.port], ["db", d.db_path],
+      ["TX_C min", d.fees.tx_c_min_koinu + " koinu"],
+      ["TX_R per-KB", d.fees.tx_r_per_kb_koinu + " koinu"],
+      ["carrier output", d.fees.carrier_output_koinu + " koinu"],
+      ["argon2", d.argon2.m_cost_kib + " KiB / t" + d.argon2.t_cost + " / p" + d.argon2.p_cost],
+      ["broadcast confirm", d.require_broadcast_confirm],
+      ["mainnet broadcast", d.allow_mainnet_broadcast],
+      ["default PQ algo", d.default_algorithm], ["backend", d.backend],
+      ["core RPC", d.core_rpc_url + " user " + d.core_rpc_user],
+      ["third-party", d.third_party_url || "—"],
+      ["electrum", d.electrum_url || "—"]].map(function (r) {
+        return "<dt>" + esc(r[0]) + "</dt><dd>" + esc(r[1]) + "</dd>";
+      }).join("");
+    $("settings-view").innerHTML = "<div class='kv'>" + rows + "</div><p class='hint'>" +
+      esc(d.note) + "</p>";
+    $("set-backend").value = d.backend;
+    $("set-rpcurl").value = d.core_rpc_url;
+    $("set-rpcuser").value = d.core_rpc_user;
+    $("set-tpurl").value = d.third_party_url || "";
+    $("set-elurl").value = d.electrum_url || "";
+    $("set-txc").value = d.fees.tx_c_min_koinu;
+    $("set-txr").value = d.fees.tx_r_per_kb_koinu;
+    $("set-carrier").value = d.fees.carrier_output_koinu;
+    $("set-algo").value = d.default_algorithm;
+  } catch (e) {
+    $("settings-view").innerHTML = "<span class='bad'>" + esc(e.message) + "</span>";
+  }
+}
+
+$("lookup-btn").addEventListener("click", async function () {
+  var addr = $("lookup-addr").value.trim();
+  if (!addr) { setMsg("lookup-msg", "Enter an address first.", "bad"); return; }
+  setMsg("lookup-msg", "Querying Electrum…");
+  $("lookup-list").innerHTML = "";
+  try {
+    var d = await api("GET", "/api/address/lookup?address=" + encodeURIComponent(addr));
+    setMsg("lookup-msg", "Confirmed <b>" + esc(d.confirmed_koinu) + "</b> koinu (" +
+      esc(koinuToDoge(d.confirmed_koinu)) + "), unconfirmed <b>" + esc(d.unconfirmed_koinu) +
+      "</b> koinu, " + esc(d.utxo_count) + " UTXO(s)" +
+      (d.height == null ? "" : " at height " + esc(d.height)) + ".", "ok");
+    var rows = (d.utxos || []).map(function (u) {
+      return "<tr><td class='mono'>" + esc(u.txid.slice(0, 16)) + "…:" + esc(u.vout) +
+        "</td><td>" + esc(u.value_koinu) + "</td><td>" +
+        (u.height === 0 ? "mempool" : esc(u.height)) + "</td></tr>";
+    }).join("");
+    $("lookup-list").innerHTML = rows ?
+      "<table><tr><th>outpoint</th><th>koinu</th><th>height</th></tr>" + rows + "</table>" : "";
+  } catch (e) {
+    setMsg("lookup-msg", "Look up failed: " + esc(e.message), "bad");
+  }
+});
+
+$("sync-btn").addEventListener("click", async function () {
+  var addr = $("lookup-addr").value.trim();
+  if (!addr) { setMsg("lookup-msg", "Enter an address first.", "bad"); return; }
+  setMsg("lookup-msg", "Syncing owned address…");
+  try {
+    var d = await api("POST", "/api/utxo/sync", { address: addr });
+    setMsg("lookup-msg", "Tracked " + esc(d.synced_utxos) + " UTXO(s), total " +
+      esc(d.tracked_total_koinu) + " koinu.", "ok");
+    loadUtxos();
+    loadDashboard();
+  } catch (e) {
+    setMsg("lookup-msg", "Sync failed: " + esc(e.message), "bad");
+  }
+});
+
+// --- sweep -----------------------------------------------------------------
+async function loadSweepAddrs() {
+  var sel = $("sweep-to");
+  if (!S.wallet) { sel.innerHTML = ""; return; }
+  try {
+    var d = await api("GET", "/api/wallet/addresses?from=0&limit=20");
+    var cur = sel.value;
+    sel.innerHTML = "";
+    (d.addresses || []).forEach(function (a) {
+      var o = document.createElement("option");
+      o.value = a.index;
+      o.textContent = "index " + a.index + " — " + a.address;
+      sel.appendChild(o);
+    });
+    if (cur) sel.value = cur;
+  } catch (e) { /* addresses load after login; leave select as-is */ }
+}
+
+$("sweep-fee-rec").addEventListener("click", async function () {
+  try {
+    var e = await api("POST", "/api/estimate", { mode: "standard" });
+    $("sweep-fee").value = e.tx_c_fee_floor_koinu;
+  } catch (err) {
+    setMsg("sweep-preview", "Fee lookup failed: " + esc(err.message), "bad");
+  }
+});
+
+$("sweep-keyfmt").addEventListener("change", function () {
+  $("sweep-key").value = "";
+  $("sweep-key").placeholder = $("sweep-keyfmt").value === "hex" ?
+    "64 hex chars (32-byte secret)" : "compressed WIF (Q…/c…)";
+});
+
+function collectSweep() {
+  var req = {
+    to_index: Number($("sweep-to").value || 0),
+    fee_koinu: $("sweep-fee").value.trim() === "" ? null : Number($("sweep-fee").value),
+  };
+  if ($("sweep-keyfmt").value === "hex") req.secret_hex = $("sweep-key").value.trim();
+  else req.wif = $("sweep-key").value.trim();
+  return req;
+}
+
+$("sweep-preview-btn").addEventListener("click", async function () {
+  setMsg("sweep-preview", "Fetching key funds…");
+  try {
+    var d = await api("POST", "/api/sweep/preview", collectSweep());
+    var ins = (d.utxos || []).map(function (u) {
+      return "<div class='mono'>" + esc(u.txid.slice(0, 16)) + "…:" + esc(u.vout) +
+        " = " + esc(u.value_koinu) + " koinu</div>";
+    }).join("");
+    setMsg("sweep-preview",
+      "<b>from</b> " + esc(d.from) + "<br>" +
+      "<b>to</b> [index " + esc(d.to_index) + "] " + esc(d.to) + "<br>" +
+      "<b>inputs</b> " + esc(d.utxo_count) + " (" + esc(d.total_koinu) + " koinu)<br>" + ins +
+      "<b>sweep amount</b> " + esc(d.sweep_koinu) + " koinu, <b>fee</b> " +
+      esc(d.fee_koinu) + " koinu<br>" +
+      "<b>warnings</b>: " + esc((d.warnings || []).join(" | ")), "");
+  } catch (e) {
+    setMsg("sweep-preview", "Preview failed: " + esc(e.message), "bad");
+  }
+});
+
+$("sweep-build-btn").addEventListener("click", async function () {
+  if (!$("sweep-confirm").checked) {
+    setMsg("sweep-built", "Tick the confirmation checkbox first.", "bad");
+    return;
+  }
+  setMsg("sweep-built", "Building & signing…");
+  try {
+    var d = await api("POST", "/api/sweep/build", collectSweep());
+    S.sweepTxid = d.txid;
+    setMsg("sweep-built",
+      "<b>sweep txid</b> <span class='mono'>" + esc(d.txid) + "</span><br>" +
+      "<b>swept</b> " + esc(d.sweep_koinu) + " koinu to " + esc(d.to) +
+      " (fee " + esc(d.fee_koinu) + ")<br>" +
+      "NOT broadcast. Use Broadcast below.", "ok");
+    $("sweep-key").value = "";
+    loadDashboard();
+  } catch (e) {
+    setMsg("sweep-built", "Build failed: " + esc(e.message), "bad");
+  }
+});
+
+$("sweep-bc-btn").addEventListener("click", async function () {
+  if (!$("sweep-bc-confirm").checked) {
+    setMsg("sweep-bc-msg", "Tick the confirmation checkbox first.", "bad");
+    return;
+  }
+  if (!S.sweepTxid) {
+    setMsg("sweep-bc-msg", "Build the sweep first.", "bad");
+    return;
+  }
+  setMsg("sweep-bc-msg", "Broadcasting…");
+  try {
+    var d = await api("POST", "/api/send/broadcast", { txid: S.sweepTxid, confirm: true });
+    setMsg("sweep-bc-msg", "Broadcast accepted: <span class='mono'>" + esc(d.txid) +
+      "</span> via " + esc(d.backend) + ".", "ok");
+    S.sweepTxid = null;
+    loadDashboard();
+  } catch (e) {
+    setMsg("sweep-bc-msg", "Broadcast failed: " + esc(e.message), "bad");
+  }
+});
+
+$("set-save").addEventListener("click", async function () {
+  setMsg("set-msg", "Saving…");
+  try {
+    var d = await api("POST", "/api/settings/update", {
+      backend: $("set-backend").value,
+      core_rpc_url: $("set-rpcurl").value.trim(),
+      core_rpc_user: $("set-rpcuser").value.trim(),
+      third_party_url: $("set-tpurl").value.trim(),
+      electrum_url: $("set-elurl").value.trim(),
+      tx_c_min_koinu: Number($("set-txc").value),
+      tx_r_per_kb_koinu: Number($("set-txr").value),
+      carrier_output_koinu: Number($("set-carrier").value),
+      default_algorithm: $("set-algo").value,
+    });
+    setMsg("set-msg", "Saved to " + esc(d.saved_to) + ".", "ok");
+    loadSettings();
+  } catch (e) {
+    setMsg("set-msg", "Save failed: " + esc(e.message), "bad");
+  }
+});
+
+$("bk-export").addEventListener("click", async function () {
+  setMsg("bk-msg", "Exporting…");
+  try {
+    var d = await api("POST", "/api/backup/export", { envelope_password: $("bk-pw").value });
+    $("bk-pw").value = "";
+    download("wallet-backup.json", JSON.stringify(d.backup, null, 2));
+    setMsg("bk-msg", "Exported " + esc(d.wallets) + " wallet(s)." + " " + esc(d.note), "ok");
+  } catch (e) {
+    setMsg("bk-msg", "Export failed: " + esc(e.message), "bad");
+  }
+});
+
+$("bk-import").addEventListener("click", async function () {
+  setMsg("bk-msg", "Importing…");
+  try {
+    var f = $("bk-file").files[0];
+    if (!f) throw new Error("choose a backup JSON file first");
+    var backup = JSON.parse(await f.text());
+    var d = await api("POST", "/api/backup/import", {
+      envelope_password: $("bk-pw").value, backup: backup,
+    });
+    $("bk-pw").value = "";
+    setMsg("bk-msg", "Imported " + esc(d.imported) + "/" + esc(d.total) +
+      " (skipped " + esc(d.skipped) + ").", "ok");
+    refreshWalletList();
+  } catch (e) {
+    setMsg("bk-msg", "Import failed: " + esc(e.message), "bad");
+  }
+});
+
+document.addEventListener("DOMContentLoaded", boot);
+
+})();
