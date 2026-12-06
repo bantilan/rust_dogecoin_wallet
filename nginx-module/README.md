@@ -74,6 +74,18 @@ Tip: for a permanent install, copy the `.so` somewhere stable such as
 `/usr/lib/nginx/modules/` and point `load_module` there instead of at the
 scratch-tree copy (which `./build.sh` wipes and rebuilds).
 
+Deploying a new build: NEVER overwrite the loaded `.so` in place (`scp`
+over the path truncates it under the running master and its next reload
+segfaults in `dlclose`). Copy to a temp name on the same filesystem and
+atomically rename over the old file, then `nginx -t` and reload:
+
+```bash
+scp objs/ngx_http_dogecoin_module.so root@host:/usr/lib/nginx/modules/ngx_http_dogecoin_module.so.new
+ssh root@host 'mv /usr/lib/nginx/modules/ngx_http_dogecoin_module.so.new \
+  /usr/lib/nginx/modules/ngx_http_dogecoin_module.so \
+  && nginx -t && systemctl reload nginx'
+```
+
 Mainnet needs the same dual opt-in as the CLI: `mainnet_explicit = true`
 in the wallet config **and** `dogecoin_pq_wallet_mainnet on;`.
 
