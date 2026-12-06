@@ -162,4 +162,5 @@ static/              single-page UI (vanilla JS, 8 tabs, honesty banner)
 tests/               9 integration suites (68 tests, all offline)
 docs/MODES.md        mode matrix + fee floors + known gaps
 install.sh build.sh run.sh   native deps / build / serve wrappers
+nginx-module/        nginx dynamic module (same API+UI in-process; see its README)
 ```

@@ -1,0 +1,22 @@
+[package]
+name = "ngx-dogecoin-pq-wallet"
+version = "0.1.0"
+edition = "2021"
+description = "nginx dynamic module for the experimental PQ Dogecoin wallet (in-process Axum dispatch)"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+# The loadable module plus the testable rlib.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dogecoin-pq-wallet = { path = ".." }
+# Pinned nginx FFI bindings (same pin as the local pagespeed-rust builds).
+ngx = "=0.5.1"
+libc = "0.2"
+axum = "0.7"
+http = "1"
+tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+serde_json = "1"

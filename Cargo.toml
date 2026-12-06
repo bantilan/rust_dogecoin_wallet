@@ -53,3 +53,9 @@ webpki-roots = "1"
 
 [profile.release]
 strip = true
+
+[workspace]
+members = ["nginx-module"]
+# Default cargo flows never need the nginx tree; build the module explicitly
+# with `cargo build -p ngx-dogecoin-pq-wallet` (see nginx-module/build.sh).
+default-members = ["."]

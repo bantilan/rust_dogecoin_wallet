@@ -1,0 +1,305 @@
+//! In-process wallet dispatch for the nginx module: plain request bytes in,
+//! Axum response out.
+//!
+//! This module intentionally uses no nginx FFI, so it unit-tests without
+//! nginx symbols. The whole API is reused unchanged: requests run through
+//! the same [`dogecoin_pq_wallet::api::router`] the standalone server uses.
+//!
+//! Runtime/state lifecycle: nginx workers are forked processes, so the Tokio
+//! runtime and the Axum `Router` are built lazily on the first request in
+//! each worker (never at config-parse time in the master). Sessions live in
+//! worker memory, exactly like the standalone server, which is why the
+//! module requires `worker_processes 1;` (see `README.md`).
+
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+use axum::body::Body;
+use dogecoin_pq_wallet::api;
+use dogecoin_pq_wallet::config::Config;
+use http::{HeaderName, HeaderValue, Method, Request, Uri};
+use tower::ServiceExt as _;
+
+/// Largest response body collected from the Axum app (QR SVG, CSV, backups).
+pub const MAX_RESPONSE_BYTES: usize = 8 << 20;
+
+/// Module-level options, set by nginx directives at config-parse time and
+/// consumed lazily by the first request in each worker.
+#[derive(Debug, Clone, Default)]
+pub struct GlobalOpts {
+    /// None = binary default (`config.toml`, relative to the worker CWD).
+    pub config_path: Option<String>,
+    /// Acts as the CLI `--mainnet` flag in the dual mainnet gate.
+    pub mainnet: bool,
+    /// None = [`dogecoin_pq_wallet::api::resolve_static_dir`].
+    pub static_dir: Option<String>,
+}
+
+static GLOBAL_OPTS: Mutex<GlobalOpts> = Mutex::new(GlobalOpts {
+    config_path: None,
+    mainnet: false,
+    static_dir: None,
+});
+
+fn opts_lock() -> std::sync::MutexGuard<'static, GlobalOpts> {
+    GLOBAL_OPTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `dogecoin_pq_wallet_config <path>;` (http context).
+pub fn set_config_path(path: &str) {
+    opts_lock().config_path = Some(path.to_string());
+}
+
+/// `dogecoin_pq_wallet_mainnet on|off;` (http context).
+pub fn set_mainnet(on: bool) {
+    opts_lock().mainnet = on;
+}
+
+/// `dogecoin_pq_wallet_static <path>;` (http context).
+pub fn set_static_dir(path: &str) {
+    opts_lock().static_dir = Some(path.to_string());
+}
+
+struct App {
+    router: axum::Router,
+}
+
+static APP: OnceLock<App> = OnceLock::new();
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// Plain response for the FFI layer to serialize into nginx.
+#[derive(Debug, Clone)]
+pub struct WalletResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl WalletResponse {
+    pub fn err(status: u16, message: &str) -> Self {
+        let body = serde_json::json!({"error": message})
+            .to_string()
+            .into_bytes();
+        Self {
+            status,
+            headers: vec![
+                ("content-type".to_string(), "application/json".to_string()),
+                ("cache-control".to_string(), "no-store".to_string()),
+            ],
+            body,
+        }
+    }
+}
+
+/// Builds the Axum app from the directive-set options. Runs at most once per
+/// worker, on the first request; every config error becomes a 500 JSON body
+/// (never a worker crash, never a secret leak).
+fn build_app() -> Result<axum::Router, String> {
+    let opts = opts_lock().clone();
+    let cfg = Config::load(opts.config_path.as_deref()).map_err(|e| format!("config: {e:#}"))?;
+    let network = cfg
+        .effective_network(opts.mainnet)
+        .map_err(|e| format!("network: {e:#}"))?;
+    let static_dir = match opts.static_dir {
+        Some(dir) => PathBuf::from(dir),
+        None => api::resolve_static_dir(),
+    };
+    let state = api::ApiState::new(
+        cfg,
+        opts.config_path
+            .unwrap_or_else(|| "config.toml".to_string()),
+        network,
+        static_dir,
+    );
+    Ok(api::router(state))
+}
+
+fn ensure_init() -> Result<(&'static App, &'static tokio::runtime::Runtime), String> {
+    // Stable-only OnceLock dance (`get_or_try_init` is still unstable):
+    // failures are retried on the next request instead of being cached.
+    if RUNTIME.get().is_none() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+        let _ = RUNTIME.set(rt);
+    }
+    if APP.get().is_none() {
+        let app = build_app().map(|router| App { router })?;
+        let _ = APP.set(app);
+    }
+    // Both cells were just populated (or already were).
+    match (APP.get(), RUNTIME.get()) {
+        (Some(app), Some(rt)) => Ok((app, rt)),
+        _ => Err("init race: OnceLock empty after set".to_string()),
+    }
+}
+
+fn build_http_request(
+    method: &str,
+    uri: &str,
+    headers: &[(Vec<u8>, Vec<u8>)],
+    body: &[u8],
+) -> Result<Request<Body>, u16> {
+    let method = Method::from_bytes(method.as_bytes()).map_err(|_| 400u16)?;
+    let uri: Uri = uri.parse().map_err(|_| 400u16)?;
+    if uri.scheme().is_none() && !uri.path().starts_with('/') {
+        return Err(400);
+    }
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::from(body.to_vec()))
+        .map_err(|_| 400u16)?;
+    // nginx already validated these; an unparseable straggler is skipped
+    // rather than failing the whole request.
+    for (name, value) in headers {
+        if let (Ok(name), Ok(value)) =
+            (HeaderName::from_bytes(name), HeaderValue::from_bytes(value))
+        {
+            req.headers_mut().append(name, value);
+        }
+    }
+    Ok(req)
+}
+
+fn dispatch(
+    rt: &tokio::runtime::Runtime,
+    router: axum::Router,
+    req: Request<Body>,
+) -> WalletResponse {
+    // A panic must become a 500, never an unwind across the nginx C frames.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async move {
+            let res = match router.oneshot(req).await {
+                Ok(res) => res,
+                Err(e) => match e {},
+            };
+            let status = res.status().as_u16();
+            let headers = res
+                .headers()
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_owned(),
+                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                    )
+                })
+                .collect();
+            let body = axum::body::to_bytes(res.into_body(), MAX_RESPONSE_BYTES)
+                .await
+                .map_err(|_| "response too large")?;
+            Ok::<_, &str>(WalletResponse {
+                status,
+                headers,
+                body: body.to_vec(),
+            })
+        })
+    }));
+    match outcome {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(message)) => WalletResponse::err(500, message),
+        Err(_) => WalletResponse::err(500, "handler panic"),
+    }
+}
+
+/// Handles one nginx request. Pure bytes in/out; the FFI layer owns all
+/// nginx interaction.
+pub fn handle_request(
+    method: &str,
+    uri: &str,
+    headers: &[(Vec<u8>, Vec<u8>)],
+    body: &[u8],
+) -> WalletResponse {
+    let (app, rt) = match ensure_init() {
+        Ok(pair) => pair,
+        Err(message) => return WalletResponse::err(500, &message),
+    };
+    let req = match build_http_request(method, uri, headers, body) {
+        Ok(req) => req,
+        Err(status) => return WalletResponse::err(status, "bad request"),
+    };
+    dispatch(rt, app.router.clone(), req)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // NOTE: no test mutates `GLOBAL_OPTS`: dispatch tests share one
+    // process-wide `APP`, and a parallel setter mutation would flake them.
+    // The setters are thin wrappers, live-tested through real nginx.
+
+    fn get(path: &str) -> WalletResponse {
+        handle_request("GET", path, &[], &[])
+    }
+
+    fn body_text(resp: &WalletResponse) -> String {
+        String::from_utf8_lossy(&resp.body).into_owned()
+    }
+
+    #[test]
+    fn health_ok() {
+        let resp = get("/health");
+        assert_eq!(200, resp.status);
+        assert!(body_text(&resp).contains("\"ok\""), "body: {resp:?}");
+        assert!(
+            resp.headers
+                .iter()
+                .any(|(n, v)| n == "content-type" && v.starts_with("application/json")),
+            "headers: {resp:?}"
+        );
+    }
+
+    #[test]
+    fn status_names_testnet_default() {
+        let resp = get("/api/status");
+        assert_eq!(200, resp.status);
+        assert!(body_text(&resp).contains("testnet"), "body: {resp:?}");
+    }
+
+    #[test]
+    fn unknown_path_404() {
+        assert_eq!(404, get("/nope-missing").status);
+    }
+
+    #[test]
+    fn bad_method_400() {
+        assert_eq!(400, handle_request("GE T", "/health", &[], &[]).status);
+    }
+
+    #[test]
+    fn bad_uri_400() {
+        assert_eq!(400, handle_request("GET", "://[bad", &[], &[]).status);
+    }
+
+    #[test]
+    fn estimate_post_json() {
+        let headers = vec![(b"content-type".to_vec(), b"application/json".to_vec())];
+        let resp = handle_request(
+            "POST",
+            "/api/estimate",
+            &headers,
+            br#"{"mode":"falcon512-reveal"}"#,
+        );
+        assert_eq!(200, resp.status, "body: {}", body_text(&resp));
+        assert!(body_text(&resp).contains("falcon512-reveal"));
+    }
+
+    #[test]
+    fn query_string_reaches_handler() {
+        // Unknown wallet + empty password shape: the handler runs (401), so
+        // routing, method mapping, and JSON error rendering all work.
+        let headers = vec![(b"content-type".to_vec(), b"application/json".to_vec())];
+        let resp = handle_request(
+            "POST",
+            "/api/auth/login?wallet=x",
+            &headers,
+            br#"{"wallet":"nope-missing","password":"x"}"#,
+        );
+        assert_eq!(401, resp.status, "body: {}", body_text(&resp));
+    }
+}

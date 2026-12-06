@@ -24,6 +24,9 @@ backup*.json
 # --- Build artifacts ---
 /target/
 vendor/
+# nginx module scratch tree + built .so (see nginx-module/build.sh).
+/nginx-module/.nginx-build/
+/nginx-module/*.so
 
 # --- Editor / OS ---
 .vscode/

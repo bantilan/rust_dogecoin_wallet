@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Live test: load the built .so into a real nginx and exercise it over HTTP.
+#
+#   ./test-live.sh            # full live test on 127.0.0.1:18081
+#   PORT=18082 ./test-live.sh # custom port
+#   KEEP=1 ./test-live.sh     # keep the temp dir for inspection
+#
+# Requires ./build.sh to have produced objs/ngx_http_dogecoin_pq_wallet_module.so.
+# Nothing here touches mainnet, real wallets, or the system nginx config:
+# everything (config, DB path, prefix) lives in a mktemp dir.
+set -euo pipefail
+
+MOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$MOD_DIR/.." && pwd)"
+SO="$MOD_DIR/.nginx-build/objs/ngx_http_dogecoin_pq_wallet_module.so"
+PORT="${PORT:-18081}"
+KEEP="${KEEP:-0}"
+
+[ -f "$SO" ] || { echo "test-live.sh: no $SO (run ./build.sh first)" >&2; exit 1; }
+command -v nginx >/dev/null || { echo "test-live.sh: nginx not on PATH" >&2; exit 1; }
+command -v curl >/dev/null || { echo "test-live.sh: curl not on PATH" >&2; exit 1; }
+
+TMP="$(mktemp -d /tmp/doge-ngx-live.XXXXXX)"
+cleanup() {
+    if [ -f "$TMP/nginx.pid" ]; then
+        nginx -s stop -c "$TMP/nginx.conf" -p "$TMP/" 2>/dev/null || true
+        for _ in $(seq 1 50); do
+            [ -f "$TMP/nginx.pid" ] || break
+            sleep 0.1
+        done
+    fi
+    if [ "$KEEP" = 1 ]; then
+        echo "test-live.sh: kept $TMP"
+    else
+        rm -rf "$TMP"
+    fi
+}
+trap cleanup EXIT
+
+# Minimal testnet config: the DB path stays inside TMP so no wallet file can
+# ever be created elsewhere, whatever the test hits.
+cat > "$TMP/wallet.toml" <<EOF
+[network]
+network = "testnet"
+
+[wallet]
+db_path = "$TMP/live-test.db"
+EOF
+
+mkdir -p "$TMP"/{client_temp,proxy_temp,fastcgi_temp,uwsgi_temp,scgi_temp,logs}
+cat > "$TMP/nginx.conf" <<EOF
+load_module $SO;
+worker_processes 1;
+error_log $TMP/error.log warn;
+pid $TMP/nginx.pid;
+events { worker_connections 64; }
+http {
+    access_log off;
+    client_body_temp_path $TMP/client_temp;
+    proxy_temp_path $TMP/proxy_temp;
+    fastcgi_temp_path $TMP/fastcgi_temp;
+    uwsgi_temp_path $TMP/uwsgi_temp;
+    scgi_temp_path $TMP/scgi_temp;
+
+    dogecoin_pq_wallet_config $TMP/wallet.toml;
+    dogecoin_pq_wallet_mainnet off;
+    dogecoin_pq_wallet_static $REPO_DIR/static;
+
+    server {
+        listen 127.0.0.1:$PORT;
+        # Enabled location: served by the wallet module.
+        location / {
+            dogecoin_pq_wallet on;
+        }
+        # No directive here: the module must DECLINE and let nginx handle it.
+        location /plain/ {
+            return 200 'bypass-ok';
+        }
+    }
+}
+EOF
+
+echo "test-live.sh: config test"
+nginx -t -c "$TMP/nginx.conf" -p "$TMP/" 2>&1 | grep -v "could not open error log" || true
+
+echo "test-live.sh: starting nginx on 127.0.0.1:$PORT"
+nginx -c "$TMP/nginx.conf" -p "$TMP/"
+for _ in $(seq 1 100); do
+    curl --max-time 2 -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+    sleep 0.1
+done
+
+PASS=0
+FAIL=0
+# Every curl carries --max-time: a hung transfer must FAIL the suite, never
+# hang it (a body-waiting curl against a keepalive HEAD otherwise stalls
+# until nginx's 75s keepalive_timeout and mis-reports as a partial file).
+CURL="curl --max-time 20"
+check() { # <name> <expected-code> <url> [curl-args...] ; body match in $MATCH
+    local name="$1" want="$2" url="$3"; shift 3
+    local body="$TMP/body.$PASS.$FAIL"
+    local code
+    code="$($CURL -s -o "$body" -w '%{http_code}' "$@" "$url" || echo CURLFAIL)"
+    if [ "$code" != "$want" ]; then
+        echo "FAIL: $name: want HTTP $want, got $code"
+        echo "--- body ---"; head -c 500 "$body" 2>/dev/null; echo; echo "---"
+        FAIL=$((FAIL + 1)); return 0
+    fi
+    if [ -n "${MATCH:-}" ] && ! grep -q "$MATCH" "$body"; then
+        echo "FAIL: $name: HTTP $code but body lacks '$MATCH'"
+        echo "--- body ---"; head -c 500 "$body" 2>/dev/null; echo; echo "---"
+        FAIL=$((FAIL + 1)); return 0
+    fi
+    echo "ok: $name (HTTP $code)"
+    PASS=$((PASS + 1))
+}
+
+MATCH='"ok"'            check "GET /health" 200 "http://127.0.0.1:$PORT/health"
+MATCH='testnet'         check "GET /api/status (testnet)" 200 "http://127.0.0.1:$PORT/api/status"
+MATCH='falcon512'       check "GET /api/algos" 200 "http://127.0.0.1:$PORT/api/algos"
+MATCH=''                check "GET /nope-missing (404)" 404 "http://127.0.0.1:$PORT/nope-missing"
+MATCH='bypass-ok'       check "GET /plain/ (module declines)" 200 "http://127.0.0.1:$PORT/plain/"
+MATCH='honesty\|Honesty\|PQ' check "GET / (static index)" 200 "http://127.0.0.1:$PORT/"
+MATCH='falcon512-reveal' check "POST /api/estimate" 200 "http://127.0.0.1:$PORT/api/estimate" \
+    -H 'content-type: application/json' -d '{"mode":"falcon512-reveal"}'
+MATCH=''                check "POST /api/auth/login unknown wallet (401)" 401 "http://127.0.0.1:$PORT/api/auth/login?wallet=x" \
+    -H 'content-type: application/json' -d '{"wallet":"nope-missing","password":"x"}'
+
+# 256 KB body: exceeds client_body_buffer_size, so nginx spools it to a temp
+# file and the module must take its file-read path (not the memory chain).
+python3 -c 'print("{\"mode\":\"falcon512-reveal\",\"pad\":\"" + "x" * 262144 + "\"}")' > "$TMP/large.json"
+MATCH='falcon512-reveal' check "POST /api/estimate 256KB spooled body" 200 "http://127.0.0.1:$PORT/api/estimate" \
+    -H 'content-type: application/json' --data-binary "@$TMP/large.json"
+
+# HEAD via -I (true HEAD semantics: headers only, no body wait). -X HEAD is
+# NOT used: curl then waits for a body per Content-Length and stalls till
+# keepalive_timeout. Asserts: 200, GET-equivalent Content-Length, and a
+# keep-alive decision (clean finalize, reusable connection).
+HEAD_OUT="$TMP/head.out"
+GET_LEN="$($CURL -s "http://127.0.0.1:$PORT/health" | wc -c)"
+if $CURL -s -D "$HEAD_OUT" -o /dev/null -I "http://127.0.0.1:$PORT/health"; then
+    HEAD_CL="$(grep -i '^content-length:' "$HEAD_OUT" | tr -d '\r' | awk '{print $2}')"
+    HEAD_CONN="$(grep -i '^connection:' "$HEAD_OUT" | tr -d '\r' | awk '{print $2}')"
+    if [ "$HEAD_CL" = "$GET_LEN" ] && [ "$HEAD_CONN" = "keep-alive" ]; then
+        echo "ok: HEAD /health (HTTP 200, content-length $HEAD_CL, keep-alive)"; PASS=$((PASS + 1))
+    else
+        echo "FAIL: HEAD /health: content-length=$HEAD_CL (GET len $GET_LEN) connection=$HEAD_CONN"; FAIL=$((FAIL + 1))
+    fi
+else
+    echo "FAIL: HEAD /health: curl error"; FAIL=$((FAIL + 1))
+fi
+# Control: HEAD against a pure-nginx location (module declines).
+$CURL -s -o /dev/null -I "http://127.0.0.1:$PORT/plain/" || { echo "FAIL: HEAD /plain/ control"; FAIL=$((FAIL + 1)); }
+
+# Static asset content-type must survive the nginx response path.
+CSS_TYPE="$($CURL -s -o /dev/null -w '%{content_type}' "http://127.0.0.1:$PORT/css/style.css")"
+if [[ "$CSS_TYPE" == text/css* ]]; then
+    echo "ok: GET /css/style.css content-type ($CSS_TYPE)"; PASS=$((PASS + 1))
+else
+    echo "FAIL: /css/style.css content-type: $CSS_TYPE"; FAIL=$((FAIL + 1))
+fi
+
+echo "---"
+echo "test-live.sh: $PASS passed, $FAIL failed"
+if grep -Ei '\[(emerg|alert|crit)' "$TMP/error.log" 2>/dev/null; then
+    echo "FAIL: nginx error log has emerg/alert/crit entries (above)"
+    FAIL=$((FAIL + 1))
+else
+    echo "ok: nginx error log clean of emerg/alert/crit"
+fi
+
+[ "$FAIL" = 0 ]
