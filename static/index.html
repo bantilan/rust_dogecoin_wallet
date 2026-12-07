@@ -36,7 +36,7 @@
       <h3>Log in</h3>
       <label>Wallet <select id="login-wallet"></select></label>
       <label>Password <input id="login-password" type="password" autocomplete="current-password"></label>
-      <div class="row"><button id="login-btn">Log in</button>
+      <div class="row"><button id="login-btn" class="primary">Log in</button>
       <span class="hint">or create:</span>
       <input id="create-name" placeholder="new wallet name" size="14">
       <input id="create-password" type="password" placeholder="password" size="14" autocomplete="new-password">
@@ -73,20 +73,20 @@
         <label>PQ key <select id="send-pqkey"></select>
           <button id="send-genkey" type="button">Generate</button></label>
       </div>
-      <div class="row"><button id="send-preview-btn">Preview</button></div>
+      <div class="row"><button id="send-preview-btn" class="primary">Preview</button></div>
       <div id="send-preview" class="msg"></div>
     </div>
     <div class="card">
       <h3>Build &amp; sign (stores locally, never broadcasts)</h3>
       <label class="confirm"><input id="send-confirm" type="checkbox"> I confirm this builds the exact transaction previewed above.</label>
-      <div class="row"><button id="send-build-btn">Build &amp; sign</button></div>
+      <div class="row"><button id="send-build-btn" class="primary">Build &amp; sign</button></div>
       <div id="send-built" class="msg"></div>
     </div>
     <div class="card">
       <h3>Broadcast (explicit, one tx at a time)</h3>
       <label class="confirm"><input id="bc-confirm" type="checkbox"> I confirm broadcasting the txid below on <span id="bc-net">testnet</span>. Mainnet additionally needs the server kill-switch.</label>
       <div class="row"><input id="bc-txid" size="70" placeholder="txid to broadcast">
-      <button id="bc-btn">Broadcast</button></div>
+      <button id="bc-btn" class="danger">Broadcast</button></div>
       <div id="bc-msg" class="msg"></div>
     </div>
     <div class="card">
@@ -138,7 +138,7 @@
             <option value="dilithium2">dilithium2 (ML-DSA-44)</option>
             <option value="raccoong44">raccoong44</option>
           </select></label>
-        <button id="pqgen-btn">Generate keypair</button>
+        <button id="pqgen-btn" class="primary">Generate keypair</button>
       </div>
       <p class="hint">Secret keys stay in server memory under the key id. Export carries public material only.</p>
       <div id="pqgen-msg" class="msg"></div>
@@ -152,7 +152,7 @@
       <label>txid <input id="ex-txid" size="70" placeholder="64 hex chars"></label>
       <label>…or raw hex <input id="ex-raw" size="70" placeholder="paste raw tx hex instead"></label>
       <label>input-0 spk (enables ECDSA check) <input id="ex-spk0" size="70" placeholder="scriptPubKey hex"></label>
-      <div class="row"><button id="ex-btn">Inspect</button></div>
+      <div class="row"><button id="ex-btn" class="primary">Inspect</button></div>
       <div id="ex-msg" class="msg"></div>
     </div>
     <div id="ex-detail"></div>
@@ -176,7 +176,7 @@
         <label>pq pk hex (commitment-only) <input id="vf-pk" size="60"></label>
         <label>pq sig hex (commitment-only) <input id="vf-sig" size="60"></label>
       </div>
-      <div class="row"><button id="vf-btn">Verify</button></div>
+      <div class="row"><button id="vf-btn" class="primary">Verify</button></div>
       <div id="vf-result" class="msg"></div>
       <div id="vf-ladder"></div>
     </div>
@@ -185,7 +185,7 @@
   <section id="page-benchmark" class="page">
     <h2>Benchmark (real local timings)</h2>
     <div class="row">
-      <button id="bench-btn">Run benchmark</button>
+      <button id="bench-btn" class="primary">Run benchmark</button>
       <button id="bench-json">Download JSON</button>
       <button id="bench-csv">Download CSV</button>
     </div>
@@ -208,19 +208,19 @@
           <button id="sweep-fee-rec" type="button">Use recommended</button></label>
       </div>
       <p class="hint">The key is used once in server memory and never stored. WIF must be compressed; HEX is always treated as a compressed key. Sweep spends the key's entire balance minus fee — no change.</p>
-      <div class="row"><button id="sweep-preview-btn">Preview</button></div>
+      <div class="row"><button id="sweep-preview-btn" class="primary">Preview</button></div>
       <div id="sweep-preview" class="msg"></div>
     </div>
     <div class="card">
       <h3>Build &amp; sign (stores locally, never broadcasts)</h3>
       <label class="confirm"><input id="sweep-confirm" type="checkbox"> I confirm sweeping the exact inputs previewed above.</label>
-      <div class="row"><button id="sweep-build-btn">Build &amp; sign</button></div>
+      <div class="row"><button id="sweep-build-btn" class="primary">Build &amp; sign</button></div>
       <div id="sweep-built" class="msg"></div>
     </div>
     <div class="card">
       <h3>Broadcast (explicit)</h3>
       <label class="confirm"><input id="sweep-bc-confirm" type="checkbox"> I confirm broadcasting the sweep on <span id="sweep-bc-net">testnet</span>.</label>
-      <div class="row"><button id="sweep-bc-btn">Broadcast sweep</button></div>
+      <div class="row"><button id="sweep-bc-btn" class="danger">Broadcast sweep</button></div>
       <div id="sweep-bc-msg" class="msg"></div>
     </div>
   </section>
@@ -253,13 +253,13 @@
             <option value="raccoong44">raccoong44</option>
           </select></label>
       </div>
-      <div class="row"><button id="set-save">Save settings</button></div>
+      <div class="row"><button id="set-save" class="primary">Save settings</button></div>
       <div id="set-msg" class="msg"></div>
     </div>
     <div class="card">
       <h3>Backup (encrypted envelope)</h3>
       <label>Envelope password <input id="bk-pw" type="password" autocomplete="new-password"></label>
-      <div class="row"><button id="bk-export">Export backup (download JSON)</button></div>
+      <div class="row"><button id="bk-export" class="primary">Export backup (download JSON)</button></div>
       <div class="row"><input id="bk-file" type="file" accept="application/json">
       <button id="bk-import">Import backup</button></div>
       <p class="hint">Envelope password SHOULD differ from wallet passwords.</p>
