@@ -3,6 +3,7 @@
  * All ids/classes here are load-bearing (app.js queries them); keep names. */
 :root {
   --bg: #ffffff;
+  --page: #f0f0f0;
   --panel: #f6f5f1;
   --ink: #1a1712;
   --muted: #6f6a5e;
@@ -19,7 +20,7 @@
 html { -webkit-text-size-adjust: 100%; }
 body {
   margin: 0;
-  background: var(--bg);
+  background: var(--page);
   color: var(--ink);
   font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
@@ -84,7 +85,7 @@ nav button.active { color: #fff; border-bottom-color: var(--gold-bright); }
   font-size: 12.5px;
   cursor: pointer;
 }
-.authbox button:hover { border-color: var(--gold-bright); color: #fff; }
+.authbox button:hover { background: #f2efe6; border-color: #f2efe6; color: #000; }
 
 /* Page frame. */
 main { max-width: 1060px; margin: 0 auto; padding: 20px 16px 8px; }
