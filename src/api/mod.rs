@@ -2,7 +2,7 @@
 //!
 //! Routes (loopback only):
 //! - Public: `/health`, `/api/status`, `/api/algos`, `/api/estimate`,
-//!   `/api/verify`, `/api/benchmark[.csv]`, `/api/tx/*`, `/api/qr`,
+//!   `/api/verify`, `/api/benchmark[.csv]`, `/api/tx/*`, `/api/qr[.png]`,
 //!   `/api/auth/login|status`, `/api/wallet/create|list`, static `/` + assets.
 //! - Session cookie: `/api/auth/logout`, `/api/wallet/balance|addresses`,
 //!   `/api/pq/keys|export`, `/api/utxo/list`, `/api/address/lookup`,
@@ -266,6 +266,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/tx/list", get(routes::tx_list))
         .route("/api/tx/:txid", get(routes::tx_detail))
         .route("/api/qr", get(routes::qr_svg))
+        .route("/api/qr.png", get(routes::qr_png))
         .route("/api/auth/login", post(routes::login))
         .route("/api/auth/logout", post(routes::logout))
         .route("/api/auth/status", get(routes::auth_status))

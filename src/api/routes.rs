@@ -2624,22 +2624,113 @@ async fn chain_height_best_effort(
 
 #[derive(Deserialize)]
 pub struct QrQuery {
-    pub text: String,
+    /// Generic payload (back-compat). Mutually exclusive with `address`.
+    pub text: Option<String>,
+    /// Dogecoin address for the validated wallet flow.
+    pub address: Option<String>,
+    /// Wallet flow only: "raw" (default) or "uri" (`dogecoin:` scheme).
+    pub format: Option<String>,
+    /// Wallet + URI flow only: DOGE decimal amount (`?amount=`).
+    pub amount: Option<String>,
+    /// Exact px per module. Absent = auto scale (>= 512 px across).
     pub scale: Option<u32>,
 }
 
-pub async fn qr_svg(Query(q): Query<QrQuery>) -> Result<Response, ApiError> {
-    if q.text.is_empty() || q.text.len() > 106 {
-        return Err(ApiError::bad_request("qr text must be 1-106 bytes"));
+/// Resolves the QR payload: strict wallet validation for `address`, length
+/// checks for generic `text`.
+fn resolve_qr_payload(q: &QrQuery) -> Result<String, ApiError> {
+    match (&q.text, &q.address) {
+        (Some(_), Some(_)) => Err(ApiError::bad_request("pass text or address, not both")),
+        (None, None) => Err(ApiError::bad_request("missing text or address")),
+        (Some(text), None) => {
+            let max = crate::api::qr::EcLevel::M.max_bytes();
+            if text.is_empty() || text.len() > max {
+                return Err(ApiError::bad_request(&format!(
+                    "qr text must be 1-{max} bytes"
+                )));
+            }
+            if text.bytes().any(|b| b.is_ascii_control()) {
+                return Err(ApiError::bad_request(
+                    "qr text must not contain control characters",
+                ));
+            }
+            Ok(text.clone())
+        }
+        (None, Some(address)) => {
+            let uri = match q.format.as_deref().unwrap_or("raw") {
+                "raw" => false,
+                "uri" => true,
+                other => {
+                    return Err(ApiError::bad_request(&format!(
+                        "qr format must be raw or uri, got {other:?}"
+                    )));
+                }
+            };
+            crate::api::qr::payment_payload(address, uri, q.amount.as_deref())
+                .map_err(|e| ApiError::bad_request(&e.to_string()))
+        }
     }
-    let matrix = crate::api::qr::encode(q.text.as_bytes())
+}
+
+fn qr_matrix_and_scale(
+    payload: &str,
+    scale: Option<u32>,
+) -> Result<(crate::api::qr::QrMatrix, u32), ApiError> {
+    let matrix = crate::api::qr::encode(payload.as_bytes())
         .map_err(|e| ApiError::bad_request(&e.to_string()))?;
-    let svg = crate::api::qr::to_svg(&matrix, q.scale.unwrap_or(6));
+    let scale = scale.unwrap_or_else(|| crate::api::qr::auto_scale(&matrix));
+    Ok((matrix, scale))
+}
+
+/// Geometry headers so clients can size output in exact module multiples.
+fn qr_geometry_headers(resp: &mut Response, matrix: &crate::api::qr::QrMatrix, scale: u32) {
+    let headers = resp.headers_mut();
+    headers.insert(
+        "x-qr-modules",
+        crate::api::qr::total_modules(matrix)
+            .to_string()
+            .parse()
+            .expect("numeric header"),
+    );
+    headers.insert(
+        "x-qr-version",
+        matrix.version.to_string().parse().expect("numeric header"),
+    );
+    headers.insert(
+        "x-qr-scale",
+        scale.to_string().parse().expect("numeric header"),
+    );
+}
+
+pub async fn qr_svg(Query(q): Query<QrQuery>) -> Result<Response, ApiError> {
+    let payload = resolve_qr_payload(&q)?;
+    let (matrix, scale) = qr_matrix_and_scale(&payload, q.scale)?;
+    let svg = crate::api::qr::to_svg(&matrix, scale);
     let mut resp = Response::new(svg.into());
     resp.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         "image/svg+xml".parse().expect("static header"),
     );
+    qr_geometry_headers(&mut resp, &matrix, scale);
+    Ok(resp)
+}
+
+pub async fn qr_png(Query(q): Query<QrQuery>) -> Result<Response, ApiError> {
+    let payload = resolve_qr_payload(&q)?;
+    let (matrix, scale) = qr_matrix_and_scale(&payload, q.scale)?;
+    let png = crate::api::qr::to_png(&matrix, scale).map_err(|e| ApiError::internal(&e))?;
+    let mut resp = Response::new(png.into());
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        "image/png".parse().expect("static header"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        "attachment; filename=\"dogecoin-qr.png\""
+            .parse()
+            .expect("static header"),
+    );
+    qr_geometry_headers(&mut resp, &matrix, scale);
     Ok(resp)
 }
 

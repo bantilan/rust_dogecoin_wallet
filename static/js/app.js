@@ -433,6 +433,43 @@ async function loadUtxos() {
 }
 
 // --- receive ---------------------------------------------------------------
+// QR payload format: "raw" (plain address, scans everywhere) or "uri"
+// (dogecoin:… payment URI, needs a wallet app to handle it).
+S.qrFormat = "raw";
+
+function qrUrls(addr) {
+  var url = BASE + "/api/qr?address=" + encodeURIComponent(addr) + "&format=" + S.qrFormat;
+  var amt = $("qr-amount").value.trim();
+  if (S.qrFormat === "uri" && amt !== "") url += "&amount=" + encodeURIComponent(amt);
+  return { svg: url, png: url.replace("/api/qr?", "/api/qr.png?") };
+}
+
+function validQrAmount() {
+  var amt = $("qr-amount").value.trim();
+  if (S.qrFormat !== "uri" || amt === "") { setMsg("qr-msg", ""); return true; }
+  if (/^\d+(\.\d{1,8})?$/.test(amt) && Number(amt) > 0) { setMsg("qr-msg", ""); return true; }
+  setMsg("qr-msg", "Amount must look like 10 or 0.5 (up to 8 decimals).", "bad");
+  return false;
+}
+
+// Size each QR to an exact multiple of its module count (read from the
+// x-qr-modules header), so no fractional pixels blur the scan. Falls back
+// to the CSS size when the header is missing.
+async function fitQrImages() {
+  var imgs = document.querySelectorAll("img.qr-img");
+  for (var img of imgs) {
+    try {
+      var res = await fetch(img.src, { method: "HEAD" });
+      var modules = parseInt(res.headers.get("x-qr-modules"), 10);
+      if (modules > 0) {
+        var k = Math.max(1, Math.floor(232 / modules));
+        img.style.width = (modules * k) + "px";
+        img.style.height = (modules * k) + "px";
+      }
+    } catch (e) { /* keep CSS fallback size */ }
+  }
+}
+
 async function loadReceive() {
   await refreshPqSelects();
   if (!S.wallet) {
@@ -443,24 +480,45 @@ async function loadReceive() {
     var from = Number($("recv-from").value) || 0;
     var d = await api("GET", "/api/wallet/addresses?from=" + from + "&limit=5");
     $("recv-list").innerHTML = (d.addresses || []).map(function (a) {
-      var qr = BASE + "/api/qr?text=" + encodeURIComponent(a.address) + "&scale=5";
-      return "<div class='card recv-item'><img src='" + qr + "' width='148' height='148' alt='QR'>" +
+      var urls = qrUrls(a.address);
+      return "<div class='card recv-item'><img class='qr-img' src='" + urls.svg + "' alt='QR'>" +
         "<div><div class='kv'><dt>index</dt><dd>" + esc(a.index) + "</dd>" +
         "<dt>address</dt><dd>" + esc(a.address) + "</dd>" +
         "<dt>pubkey</dt><dd>" + esc(a.pubkey_compressed) + "</dd></div>" +
-        "<button data-addr='" + esc(a.address) + "' class='copy-btn'>Copy address</button></div></div>";
+        "<button data-addr='" + esc(a.address) + "' class='copy-btn'>Copy address</button>" +
+        " <a class='qr-dl' href='" + urls.png + "' download='dogecoin-" +
+        esc(a.address.slice(0, 8)) + ".png'>PNG</a></div></div>";
     }).join("");
     document.querySelectorAll(".copy-btn").forEach(function (b) {
       b.addEventListener("click", function () {
         if (navigator.clipboard) navigator.clipboard.writeText(b.dataset.addr);
       });
     });
+    document.querySelectorAll("img.qr-img").forEach(function (img) {
+      img.addEventListener("error", function () {
+        var s = document.createElement("span");
+        s.className = "bad";
+        s.textContent = "QR unavailable (check address/amount)";
+        img.replaceWith(s);
+      }, { once: true });
+    });
+    fitQrImages();
   } catch (e) {
     $("recv-list").innerHTML = "<span class='bad'>" + esc(e.message) + "</span>";
   }
 }
 
 $("recv-reload").addEventListener("click", loadReceive);
+
+$("qr-format").addEventListener("change", function () {
+  S.qrFormat = $("qr-format").value;
+  $("qr-amount").disabled = S.qrFormat !== "uri";
+  if (validQrAmount()) loadReceive();
+});
+
+$("qr-amount").addEventListener("change", function () {
+  if (validQrAmount()) loadReceive();
+});
 
 $("recv-pqkey").addEventListener("change", async function () {
   var id = $("recv-pqkey").value;

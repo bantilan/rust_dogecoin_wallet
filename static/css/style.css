@@ -2,6 +2,7 @@
  * Flat surfaces, hairline rules, tabular numerals, one gold accent.
  * All ids/classes here are load-bearing (app.js queries them); keep names. */
 :root {
+  color-scheme: light;
   --bg: #ffffff;
   --page: #f0f0f0;
   --panel: #f6f5f1;
@@ -190,7 +191,23 @@ tr:last-child td { border-bottom: 0; }
 
 /* Receive page + verify ladder. */
 .recv-item { display: flex; gap: 18px; align-items: flex-start; }
-.recv-item img { background: #fff; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+/* QR codes: content-box keeps padding/border OUTSIDE the module grid
+ * (border-box padding would shrink it to fractional pixels and blur the
+ * scan). JS sizes each img to an exact multiple of its module count;
+ * the CSS size below is only the pre-measurement fallback. */
+.qr-img {
+  width: 232px;
+  height: 232px;
+  aspect-ratio: 1 / 1;
+  box-sizing: content-box;
+  background: #fff;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  image-rendering: pixelated;
+}
+.qr-dl { font-size: 13px; margin-left: 10px; white-space: nowrap; }
+input:disabled { opacity: 0.55; }
 .ladder { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0; }
 .ladder span {
   padding: 4px 10px;

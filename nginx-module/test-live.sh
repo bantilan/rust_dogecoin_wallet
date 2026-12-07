@@ -181,6 +181,29 @@ for BAD in '/dogecoin/' 'dogecoin' '/'; do
     fi
 done
 
+# QR endpoints: validated wallet flow, generic text, PNG download, rejects.
+QR_ADDR="nkFKr3zX66HmoLb38BdPGTV1Fx7BZsVExd"
+MATCH='<svg' check "GET /api/qr?address= (svg)" 200 "http://127.0.0.1:$PORT/api/qr?address=$QR_ADDR"
+MATCH='<svg' check "GET /api/qr?address=&format=uri&amount=10" 200 "http://127.0.0.1:$PORT/api/qr?address=$QR_ADDR&format=uri&amount=10"
+MATCH='<svg' check "GET /api/qr?text= (generic)" 200 "http://127.0.0.1:$PORT/api/qr?text=hello-qr"
+MATCH='' check "GET /api/qr?address=bogus (400)" 400 "http://127.0.0.1:$PORT/api/qr?address=bogus!!"
+MATCH='' check "GET /api/qr empty (400)" 400 "http://127.0.0.1:$PORT/api/qr"
+MATCH='' check "GET /api/qr?format=bogus (400)" 400 "http://127.0.0.1:$PORT/api/qr?address=$QR_ADDR&format=bogus"
+MATCH='' check "GET /api/qr?amount=xx (400)" 400 "http://127.0.0.1:$PORT/api/qr?address=$QR_ADDR&format=uri&amount=xx"
+QR_PNG="$TMP/qr.png"
+QR_CODE="$($CURL -s -o "$QR_PNG" -w '%{http_code}:%{content_type}' "http://127.0.0.1:$PORT/api/qr.png?address=$QR_ADDR")"
+if [ "$QR_CODE" = "200:image/png" ] && [ -s "$QR_PNG" ]; then
+    echo "ok: GET /api/qr.png (HTTP 200, image/png, non-empty)"; PASS=$((PASS + 1))
+else
+    echo "FAIL: GET /api/qr.png: $QR_CODE"; FAIL=$((FAIL + 1))
+fi
+QR_MODS="$($CURL -s -D - -o /dev/null "http://127.0.0.1:$PORT/api/qr?address=$QR_ADDR" | grep -i '^x-qr-modules:' | tr -d '\r' | awk '{print $2}')"
+if [ "$QR_MODS" = "37" ]; then
+    echo "ok: x-qr-modules header (37 for V3 address)"; PASS=$((PASS + 1))
+else
+    echo "FAIL: x-qr-modules header: '$QR_MODS' (want 37)"; FAIL=$((FAIL + 1))
+fi
+
 # Root index must NOT carry a base tag (standalone shape unchanged).
 if $CURL -s "http://127.0.0.1:$PORT/" | grep -q '<base'; then
     echo "FAIL: GET / unexpectedly contains a base tag"; FAIL=$((FAIL + 1))

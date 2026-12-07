@@ -48,6 +48,7 @@ libc = "0.2"
 # no OpenSSL dependency, keeping builds reproducible.
 rustls = "0.23"
 webpki-roots = "1"
+png = "0.18.1"
 
 [build-dependencies]
 
@@ -59,3 +60,6 @@ members = ["nginx-module"]
 # Default cargo flows never need the nginx tree; build the module explicitly
 # with `cargo build -p ngx_dogecoin` (see nginx-module/build.sh).
 default-members = ["."]
+
+[dev-dependencies]
+rxing = { version = "0.9.4", default-features = false, features = ["decoders", "encoders", "encoding_rs", "qrcode"] }

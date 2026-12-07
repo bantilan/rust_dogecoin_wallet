@@ -120,6 +120,15 @@
       <button id="recv-reload">Reload addresses</button>
       <label>from <input id="recv-from" value="0" size="4" inputmode="numeric"></label>
     </div>
+    <div class="row">
+      <label>QR format
+        <select id="qr-format">
+          <option value="raw">Raw address</option>
+          <option value="uri">Payment URI (dogecoin:…)</option>
+        </select></label>
+      <label>Amount (DOGE, URI only) <input id="qr-amount" placeholder="e.g. 10" inputmode="decimal" disabled></label>
+    </div>
+    <div id="qr-msg" class="msg"></div>
     <div id="recv-list"></div>
     <div class="card">
       <h3>Selected PQ public key (for the sender's commitment reference)</h3>
