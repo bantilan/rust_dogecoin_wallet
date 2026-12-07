@@ -15,6 +15,7 @@
 //! Electrum backend, the P2P/SPV scan path once linked, or a third-party
 //! API); P2P broadcast/scan needs a native libdogecoin and is a stub here.
 
+pub mod dogechain;
 pub mod electrum;
 pub mod http;
 
@@ -121,6 +122,192 @@ pub trait ChainProvider {
     fn raw_tx(&self, txid_hex: &str) -> Result<Option<String>, ChainError>;
     /// Broadcast a raw tx (hex). Returns the display txid. Policy-gated.
     fn broadcast(&self, raw_tx_hex: &str, confirm: BroadcastConfirm) -> Result<String, ChainError>;
+    /// On-chain status of a txid. The default (raw-tx presence) cannot see
+    /// confirmation heights; indexed backends override with height data.
+    fn tx_status(&self, txid_hex: &str) -> Result<TxStatus, ChainError> {
+        match self.raw_tx(txid_hex)? {
+            Some(_) => Ok(TxStatus::Mempool),
+            None => Ok(TxStatus::Unseen),
+        }
+    }
+}
+
+/// On-chain status of one transaction (per-leg tracking).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxStatus {
+    /// Backend has never seen this txid.
+    Unseen,
+    /// Accepted / visible, confirmation height unknown (mempool or unindexed).
+    Mempool,
+    /// Mined at `block_height` (confirmations = tip - height + 1).
+    Mined { block_height: u32 },
+}
+
+// ---------------------------------------------------------------------------
+// Broadcast error classification + bounded retry (pair sequencing)
+// ---------------------------------------------------------------------------
+
+/// What a broadcast failure means for retry policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BroadcastClass {
+    /// Already known / in mempool / duplicate: success (idempotent).
+    AlreadyKnown,
+    /// Parent unknown or inputs not yet visible: retry while the parent lands.
+    MissingInputs,
+    /// Fee below relay/miner minimum: permanent until rebuilt with more fee.
+    InsufficientFee,
+    /// Policy refusal or consensus rejection: permanent, do not retry.
+    Rejected,
+    /// Transport / timeout / unparseable reply: retry with backoff.
+    Transport,
+}
+
+/// Classify a broadcast error from its backend message. Matching is
+/// substring-based over known Core/ElectrumX wordings; unknown rejections
+/// fail closed as [`BroadcastClass::Rejected`] (no endless retry of an
+/// invalid transaction).
+pub fn classify_broadcast_error(e: &ChainError) -> BroadcastClass {
+    match e {
+        ChainError::Refused(_) | ChainError::Unsupported(_) | ChainError::Unavailable(_) => {
+            BroadcastClass::Rejected
+        }
+        ChainError::Transport(_) => BroadcastClass::Transport,
+        ChainError::Parse(m) => {
+            // Our own pre-send well-formedness checks are permanent.
+            if m.starts_with("broadcast body") {
+                BroadcastClass::Rejected
+            } else {
+                BroadcastClass::Transport
+            }
+        }
+        ChainError::Rpc { message, .. } => {
+            let m = message.to_ascii_lowercase();
+            if m.contains("already")
+                || m.contains("duplicate")
+                || m.contains("txn-already")
+                || m.contains("tx-already")
+                || m.contains("already in mempool")
+                || m.contains("already known")
+            {
+                BroadcastClass::AlreadyKnown
+            } else if m.contains("missing inputs")
+                || m.contains("missingorspent")
+                || m.contains("bad-txns-inputs")
+                || m.contains("no such")
+                || m.contains("unknown parent")
+                || m.contains("orphan")
+                || m.contains("mempool conflict")
+            {
+                BroadcastClass::MissingInputs
+            } else if m.contains("fee")
+                || m.contains("min relay")
+                || m.contains("minrelay")
+                || m.contains("insufficient")
+                || m.contains("too low")
+                || m.contains("dust")
+            {
+                BroadcastClass::InsufficientFee
+            } else {
+                BroadcastClass::Rejected
+            }
+        }
+    }
+}
+
+/// Bounded retry schedule for one broadcast. Sleeps happen on the caller's
+/// (blocking) thread; [`RetryPolicy::test`] disables sleeping for unit tests.
+#[derive(Debug, Clone)]
+pub struct RetryPolicy {
+    pub max_attempts: u32,
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+}
+
+impl RetryPolicy {
+    /// Production default: 5 attempts, 0.5s → 1s → 2s → 4s backoff.
+    pub fn default_policy() -> Self {
+        Self {
+            max_attempts: 5,
+            base_delay_ms: 500,
+            max_delay_ms: 8000,
+        }
+    }
+
+    /// Test policy: same attempt budget, no sleeping.
+    pub fn test() -> Self {
+        Self {
+            max_attempts: 5,
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+        }
+    }
+
+    fn delay_before(&self, attempt: u32) -> u64 {
+        if attempt <= 1 {
+            return 0;
+        }
+        let shift = attempt.saturating_sub(2).min(10);
+        self.base_delay_ms
+            .saturating_mul(1 << shift)
+            .min(self.max_delay_ms)
+    }
+}
+
+/// Outcome of a retried broadcast: the accepted txid, whether the backend
+/// already knew it (idempotent re-broadcast), and attempts spent.
+#[derive(Debug, Clone)]
+pub struct BroadcastReceipt {
+    pub txid: String,
+    pub already_known: bool,
+    pub attempts: u32,
+}
+
+/// Broadcast with classification + bounded exponential backoff.
+/// `attempt` performs ONE broadcast round; `expected_txid` is the locally
+/// computed txid the backend MUST echo back (a mismatch is a hard error —
+/// the backend accepted something else). Returns the first permanent
+/// failure; retryable classes exhaust `policy.max_attempts` first.
+pub fn broadcast_with_retry(
+    mut attempt: impl FnMut() -> Result<String, ChainError>,
+    expected_txid: &str,
+    policy: &RetryPolicy,
+) -> Result<BroadcastReceipt, ChainError> {
+    let mut last_err: Option<ChainError> = None;
+    for n in 1..=policy.max_attempts.max(1) {
+        let delay = policy.delay_before(n);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        match attempt() {
+            Ok(txid) => {
+                if !txid.eq_ignore_ascii_case(expected_txid) {
+                    return Err(ChainError::Parse(
+                        "backend accepted a different txid than the local one".to_string(),
+                    ));
+                }
+                return Ok(BroadcastReceipt {
+                    txid,
+                    already_known: false,
+                    attempts: n,
+                });
+            }
+            Err(e) => match classify_broadcast_error(&e) {
+                BroadcastClass::AlreadyKnown => {
+                    return Ok(BroadcastReceipt {
+                        txid: expected_txid.to_string(),
+                        already_known: true,
+                        attempts: n,
+                    })
+                }
+                BroadcastClass::MissingInputs | BroadcastClass::Transport => {
+                    last_err = Some(e);
+                }
+                BroadcastClass::InsufficientFee | BroadcastClass::Rejected => return Err(e),
+            },
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| ChainError::Transport("broadcast retry budget exhausted".to_string())))
 }
 
 // ---------------------------------------------------------------------------
@@ -128,13 +315,18 @@ pub trait ChainProvider {
 // ---------------------------------------------------------------------------
 
 /// In-memory chain for tests and offline flows. Broadcasts are recorded, never sent.
+/// Accepted broadcasts enter the mempool set (`raw_tx` serves them); [`MockProvider::mine_tx`]
+/// promotes them to mined. [`MockProvider::fail_next_broadcasts`] injects scripted failures
+/// for retry-path tests.
 #[derive(Debug)]
 pub struct MockProvider {
     network: Network,
     height: u32,
     utxos: HashMap<String, Vec<Utxo>>,
-    txs: HashMap<String, String>,
+    txs: RefCell<HashMap<String, String>>,
+    mined: RefCell<HashMap<String, u32>>,
     broadcast_log: RefCell<Vec<String>>,
+    failures: RefCell<std::collections::VecDeque<ChainError>>,
     policy: BroadcastPolicy,
 }
 
@@ -144,8 +336,10 @@ impl MockProvider {
             network,
             height,
             utxos: HashMap::new(),
-            txs: HashMap::new(),
+            txs: RefCell::new(HashMap::new()),
+            mined: RefCell::new(HashMap::new()),
             broadcast_log: RefCell::new(Vec::new()),
+            failures: RefCell::new(std::collections::VecDeque::new()),
             policy: BroadcastPolicy {
                 network,
                 require_confirm: true,
@@ -167,11 +361,30 @@ impl MockProvider {
     }
 
     pub fn add_tx(&mut self, txid_hex: &str, raw_hex: &str) {
-        self.txs.insert(txid_hex.to_string(), raw_hex.to_string());
+        self.txs
+            .borrow_mut()
+            .insert(txid_hex.to_string(), raw_hex.to_string());
     }
 
     pub fn set_height(&mut self, height: u32) {
         self.height = height;
+    }
+
+    /// Promote a known txid to mined at `block_height` (same-block tests mine
+    /// both legs at one height).
+    pub fn mine_tx(&mut self, txid_hex: &str, block_height: u32) {
+        self.mined
+            .borrow_mut()
+            .insert(txid_hex.to_string(), block_height);
+        if block_height > self.height {
+            self.height = block_height;
+        }
+    }
+
+    /// Script the next `errors.len()` broadcast calls to fail in order (each
+    /// failure is still logged as an attempt). Extra broadcasts succeed.
+    pub fn fail_next_broadcasts(&self, errors: Vec<ChainError>) {
+        self.failures.borrow_mut().extend(errors);
     }
 
     /// What would have been broadcast (test assertions only).
@@ -198,7 +411,7 @@ impl ChainProvider for MockProvider {
     }
 
     fn raw_tx(&self, txid_hex: &str) -> Result<Option<String>, ChainError> {
-        Ok(self.txs.get(txid_hex).cloned())
+        Ok(self.txs.borrow().get(txid_hex).cloned())
     }
 
     fn broadcast(&self, raw_tx_hex: &str, confirm: BroadcastConfirm) -> Result<String, ChainError> {
@@ -207,8 +420,26 @@ impl ChainProvider for MockProvider {
             .map_err(|_| ChainError::Parse("broadcast body is not hex".to_string()))?;
         let tx = crate::transaction::parse_legacy(&raw)
             .map_err(|e| ChainError::Parse(format!("broadcast body: {e}")))?;
+        let txid = tx.txid_hex();
         self.broadcast_log.borrow_mut().push(raw_tx_hex.to_string());
-        Ok(tx.txid_hex())
+        if let Some(err) = self.failures.borrow_mut().pop_front() {
+            return Err(err);
+        }
+        // Accepted: visible to raw_tx / tx_status like a mempool entry.
+        self.txs
+            .borrow_mut()
+            .insert(txid.clone(), raw_tx_hex.to_string());
+        Ok(txid)
+    }
+
+    fn tx_status(&self, txid_hex: &str) -> Result<TxStatus, ChainError> {
+        if let Some(h) = self.mined.borrow().get(txid_hex).copied() {
+            return Ok(TxStatus::Mined { block_height: h });
+        }
+        match self.txs.borrow().get(txid_hex) {
+            Some(_) => Ok(TxStatus::Mempool),
+            None => Ok(TxStatus::Unseen),
+        }
     }
 }
 
@@ -221,7 +452,6 @@ impl ChainProvider for MockProvider {
 /// The RPC password must come from an env var / secret store, never config or logs.
 #[derive(Debug, Clone)]
 pub struct CoreRpcProvider {
-    network: Network,
     url: String,
     user: String,
     timeout: Duration,
@@ -229,10 +459,10 @@ pub struct CoreRpcProvider {
 
 impl CoreRpcProvider {
     /// `url` like `http://127.0.0.1:44555` (testnet RPC default port).
-    pub fn new(network: Network, url: &str, user: &str) -> Result<Self, ChainError> {
+    /// `network` documents the expected chain (Core itself is the authority).
+    pub fn new(_network: Network, url: &str, user: &str) -> Result<Self, ChainError> {
         http::parse_url(url).map_err(|e| ChainError::Transport(e.to_string()))?;
         Ok(Self {
-            network,
             url: url.to_string(),
             user: user.to_string(),
             timeout: Duration::from_secs(15),
@@ -344,6 +574,66 @@ impl CoreRpcProvider {
             .map(|s| s.to_string())
             .ok_or_else(|| ChainError::Parse("sendrawtransaction is not a txid".to_string()))
     }
+
+    /// Live UTXO lookup (network I/O): `Some(script_pubkey_hex)` while the
+    /// outpoint is unspent, `None` when spent or unknown to Core. The coin
+    /// value is deliberately NOT parsed (Core reports decimal floats; this
+    /// wallet keeps integer koinu from its own transaction bytes).
+    pub fn live_gettxout(
+        &self,
+        rpc_password: &str,
+        txid_hex: &str,
+        vout: u32,
+    ) -> Result<Option<String>, ChainError> {
+        let v = self.call(
+            rpc_password,
+            "gettxout",
+            &serde_json::json!([txid_hex, vout, false]),
+        )?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        v.get("scriptPubKey")
+            .and_then(|s| s.get("hex"))
+            .and_then(|h| h.as_str())
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| ChainError::Parse("gettxout.scriptPubKey.hex missing".to_string()))
+    }
+
+    /// Live per-tx status (network I/O): verbose `getrawtransaction` gives
+    /// confirmations + blockhash, `getblock` resolves the height. `None` when
+    /// Core reports no such transaction (unseen).
+    pub fn live_tx_status(
+        &self,
+        rpc_password: &str,
+        txid_hex: &str,
+    ) -> Result<TxStatus, ChainError> {
+        let v = match self.call(
+            rpc_password,
+            "getrawtransaction",
+            &serde_json::json!([txid_hex, true]),
+        ) {
+            Ok(v) => v,
+            Err(ChainError::Rpc { code: -5, .. }) => return Ok(TxStatus::Unseen),
+            Err(e) => return Err(e),
+        };
+        let confirmations = v.get("confirmations").and_then(|c| c.as_u64()).unwrap_or(0);
+        if confirmations == 0 {
+            return Ok(TxStatus::Mempool);
+        }
+        let Some(blockhash) = v.get("blockhash").and_then(|b| b.as_str()) else {
+            return Ok(TxStatus::Mempool);
+        };
+        let block = self.call(rpc_password, "getblock", &serde_json::json!([blockhash]))?;
+        let height = block
+            .get("height")
+            .and_then(|h| h.as_u64())
+            .and_then(|h| u32::try_from(h).ok())
+            .ok_or_else(|| ChainError::Parse("getblock.height is not a u32".to_string()))?;
+        Ok(TxStatus::Mined {
+            block_height: height,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -417,18 +707,16 @@ impl ChainProvider for P2pProvider {
 /// Response shapes are parsed defensively as `serde_json::Value`.
 #[derive(Debug, Clone)]
 pub struct ThirdPartyProvider {
-    network: Network,
     base_url: String,
-    timeout: Duration,
 }
 
 impl ThirdPartyProvider {
-    pub fn new(network: Network, base_url: &str) -> Result<Self, ChainError> {
+    /// `network` documents the expected chain; callers pass their own
+    /// timeouts per call.
+    pub fn new(_network: Network, base_url: &str) -> Result<Self, ChainError> {
         http::parse_url(base_url).map_err(|e| ChainError::Transport(e.to_string()))?;
         Ok(Self {
-            network,
             base_url: base_url.trim_end_matches('/').to_string(),
-            timeout: Duration::from_secs(15),
         })
     }
 
@@ -592,6 +880,149 @@ mod tests {
         assert_eq!(utxos.len(), 1);
         assert_eq!((utxos[0].vout, utxos[0].value_koinu), (2, 500));
         assert!(ThirdPartyProvider::parse_utxos(b"{}").is_err());
+    }
+
+    #[test]
+    fn broadcast_classification_covers_known_wordings() {
+        use BroadcastClass::*;
+        let rpc = |m: &str| ChainError::Rpc {
+            code: -26,
+            message: m.to_string(),
+        };
+        assert_eq!(
+            classify_broadcast_error(&rpc("txn-already-in-mempool")),
+            AlreadyKnown
+        );
+        assert_eq!(
+            classify_broadcast_error(&rpc("Transaction already in block chain")),
+            AlreadyKnown
+        );
+        assert_eq!(
+            classify_broadcast_error(&rpc("bad-txns-inputs-missingorspent")),
+            MissingInputs
+        );
+        assert_eq!(
+            classify_broadcast_error(&rpc("Missing inputs")),
+            MissingInputs
+        );
+        assert_eq!(
+            classify_broadcast_error(&rpc("No such mempool or blockchain transaction.")),
+            MissingInputs
+        );
+        assert_eq!(
+            classify_broadcast_error(&rpc("min relay fee not met")),
+            InsufficientFee
+        );
+        assert_eq!(
+            classify_broadcast_error(&rpc("insufficient fee, rejecting replacement")),
+            InsufficientFee
+        );
+        // Unknown consensus rejections fail fast (no endless retry).
+        assert_eq!(
+            classify_broadcast_error(&rpc("bad-txns-vout-negative")),
+            Rejected
+        );
+        assert_eq!(
+            classify_broadcast_error(&ChainError::Transport("timeout".to_string())),
+            Transport
+        );
+        assert_eq!(
+            classify_broadcast_error(&ChainError::Parse("broadcast body: bad".to_string())),
+            Rejected
+        );
+        assert_eq!(
+            classify_broadcast_error(&ChainError::Refused("policy".to_string())),
+            Rejected
+        );
+    }
+
+    #[test]
+    fn retry_succeeds_after_transient_failures_and_validates_txid() {
+        let policy = RetryPolicy::test();
+        // 2 transient failures, then success echoing the expected txid.
+        let mut calls = 0;
+        let receipt = broadcast_with_retry(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(ChainError::Transport("timeout".to_string()))
+                } else {
+                    Ok("ab".repeat(32))
+                }
+            },
+            &"ab".repeat(32),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!((receipt.attempts, receipt.already_known), (3, false));
+        // Already-known is success (idempotent re-broadcast).
+        let receipt = broadcast_with_retry(
+            || {
+                Err(ChainError::Rpc {
+                    code: -27,
+                    message: "Transaction already in block chain".to_string(),
+                })
+            },
+            &"ab".repeat(32),
+            &policy,
+        )
+        .unwrap();
+        assert!(receipt.already_known);
+        // A backend echoing a DIFFERENT txid is a hard error, not success.
+        assert!(broadcast_with_retry(|| Ok("cc".repeat(32)), &"ab".repeat(32), &policy).is_err());
+        // Permanent rejections fail fast (single attempt).
+        let mut calls = 0;
+        let err = broadcast_with_retry(
+            || {
+                calls += 1;
+                Err(ChainError::Rpc {
+                    code: -26,
+                    message: "bad-txns-vout-negative".to_string(),
+                })
+            },
+            &"ab".repeat(32),
+            &policy,
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(matches!(err, ChainError::Rpc { .. }));
+        // Retryable failures exhaust the budget, then surface the last error.
+        let mut calls = 0;
+        let err = broadcast_with_retry(
+            || {
+                calls += 1;
+                Err(ChainError::Transport("down".to_string()))
+            },
+            &"ab".repeat(32),
+            &policy,
+        )
+        .unwrap_err();
+        assert_eq!(calls, 5);
+        assert!(matches!(err, ChainError::Transport(_)));
+    }
+
+    #[test]
+    fn mock_mempool_mined_lifecycle_and_failure_injection() {
+        let mut m = MockProvider::new(Network::Testnet, 100);
+        let tx = crate::transaction::TxTemplate::new(
+            vec![crate::transaction::TxIn::unsigned([0x22; 32], 0)],
+            vec![],
+        );
+        let hex_tx = hex::encode(tx.serialize());
+        let txid = tx.txid_hex();
+        assert_eq!(m.tx_status(&txid).unwrap(), TxStatus::Unseen);
+        m.fail_next_broadcasts(vec![ChainError::Transport("flaky".to_string())]);
+        assert!(m.broadcast(&hex_tx, BroadcastConfirm::confirmed()).is_err());
+        assert_eq!(m.tx_status(&txid).unwrap(), TxStatus::Unseen);
+        m.broadcast(&hex_tx, BroadcastConfirm::confirmed()).unwrap();
+        assert_eq!(m.tx_status(&txid).unwrap(), TxStatus::Mempool);
+        m.mine_tx(&txid, 101);
+        assert_eq!(
+            m.tx_status(&txid).unwrap(),
+            TxStatus::Mined { block_height: 101 }
+        );
+        // Policy gates still hold (tested elsewhere); log shows both attempts.
+        assert_eq!(m.broadcast_log().len(), 2);
     }
 
     #[test]

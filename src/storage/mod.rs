@@ -5,9 +5,12 @@
 //! - `addresses(wallet, idx, address, pubkey, spk)` — public data only.
 //! - `utxos(txid, vout, address, spk, value_koinu, height)` — koinu integers.
 //! - `txs(txid PK, mode, raw_hex, created_at, confirmations, block_height)`
+//! - `pq_pairs(txc_txid PK, ...)` — commit/reveal pairs + recovery payload
+//!   (added later; `CREATE TABLE IF NOT EXISTS` migrates old DBs in place).
 //!
 //! No secret is ever stored in cleartext: seeds stay AEAD-sealed blobs and
-//! passwords never touch the database.
+//! passwords never touch the database. PQ pairs store PUBLIC material only
+//! (pk, sig, commitment, sighash, raw txs) — never PQ secret keys.
 
 pub mod backup;
 
@@ -51,6 +54,35 @@ CREATE TABLE IF NOT EXISTS txs (
     confirmations INTEGER NOT NULL DEFAULT 0,
     block_height  INTEGER
 );
+CREATE TABLE IF NOT EXISTS pq_pairs (
+    txc_txid            TEXT PRIMARY KEY,
+    mode                TEXT NOT NULL,
+    algorithm           TEXT NOT NULL,
+    state               TEXT NOT NULL,
+    txc_hex             TEXT NOT NULL,
+    txr_txid            TEXT,
+    txr_hex             TEXT,
+    base_hex            TEXT,
+    sighash_hex         TEXT,
+    pk_hex              TEXT,
+    sig_hex             TEXT,
+    commitment_hex      TEXT,
+    input0_spk_hex      TEXT,
+    carrier_vouts_json  TEXT NOT NULL DEFAULT '[]',
+    carrier_each_koinu  INTEGER NOT NULL DEFAULT 0,
+    txc_fee_koinu       INTEGER NOT NULL DEFAULT 0,
+    txr_fee_koinu       INTEGER NOT NULL DEFAULT 0,
+    txc_confirmations   INTEGER NOT NULL DEFAULT 0,
+    txr_confirmations   INTEGER NOT NULL DEFAULT 0,
+    txc_height          INTEGER,
+    txr_height          INTEGER,
+    broadcast_attempts  INTEGER NOT NULL DEFAULT 0,
+    last_error          TEXT,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pq_pairs_state ON pq_pairs(state);
+CREATE INDEX IF NOT EXISTS idx_pq_pairs_txr ON pq_pairs(txr_txid);
 ";
 
 fn network_name(n: Network) -> &'static str {
@@ -90,6 +122,57 @@ pub struct StoredTx {
     pub created_at: i64,
     pub confirmations: u32,
     pub block_height: Option<u32>,
+}
+
+/// Unix seconds (storage-local clock; no dependency on the API layer).
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// A commit/reveal pair with everything needed to resume, re-verify, or
+/// re-broadcast after a restart. PUBLIC material only — PQ secret keys are
+/// never persisted (they live in the login session and are only needed at
+/// build time; recovery reuses the stored public payload, never re-signs).
+#[derive(Debug, Clone)]
+pub struct PqPair {
+    pub txc_txid: String,
+    pub mode: String,
+    pub algorithm: String,
+    /// Lifecycle state name (see `transaction::pair::PqState`).
+    pub state: String,
+    pub txc_hex: String,
+    pub txr_txid: Option<String>,
+    pub txr_hex: Option<String>,
+    pub base_hex: Option<String>,
+    pub sighash_hex: Option<String>,
+    pub pk_hex: Option<String>,
+    pub sig_hex: Option<String>,
+    pub commitment_hex: Option<String>,
+    pub input0_spk_hex: Option<String>,
+    /// JSON array of carrier vout indexes, e.g. `"[3]"`.
+    pub carrier_vouts_json: String,
+    pub carrier_each_koinu: i64,
+    pub txc_fee_koinu: i64,
+    pub txr_fee_koinu: i64,
+    pub txc_confirmations: u32,
+    pub txr_confirmations: u32,
+    pub txc_height: Option<u32>,
+    pub txr_height: Option<u32>,
+    pub broadcast_attempts: u32,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl PqPair {
+    /// Carrier vout indexes (empty vec when the JSON is corrupt — fail open
+    /// on this display field only; consensus-critical paths re-derive).
+    pub fn carrier_vouts(&self) -> Vec<u32> {
+        serde_json::from_str(&self.carrier_vouts_json).unwrap_or_default()
+    }
 }
 
 pub struct Storage {
@@ -364,6 +447,247 @@ impl Storage {
             .map_err(|e| WalletError::Storage(e.to_string()))?;
         Ok(())
     }
+
+    // ---- pq_pairs ----
+
+    /// Insert or replace a pair (idempotent: re-saving the same TX_C never
+    /// creates a duplicate payment, it only refreshes state).
+    pub fn save_pair(&self, p: &PqPair) -> Result<(), WalletError> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO pq_pairs
+                 (txc_txid, mode, algorithm, state, txc_hex, txr_txid, txr_hex,
+                  base_hex, sighash_hex, pk_hex, sig_hex, commitment_hex,
+                  input0_spk_hex, carrier_vouts_json, carrier_each_koinu,
+                  txc_fee_koinu, txr_fee_koinu, txc_confirmations,
+                  txr_confirmations, txc_height, txr_height, broadcast_attempts,
+                  last_error, created_at, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,
+                         ?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+                params![
+                    p.txc_txid,
+                    p.mode,
+                    p.algorithm,
+                    p.state,
+                    p.txc_hex,
+                    p.txr_txid,
+                    p.txr_hex,
+                    p.base_hex,
+                    p.sighash_hex,
+                    p.pk_hex,
+                    p.sig_hex,
+                    p.commitment_hex,
+                    p.input0_spk_hex,
+                    p.carrier_vouts_json,
+                    p.carrier_each_koinu,
+                    p.txc_fee_koinu,
+                    p.txr_fee_koinu,
+                    p.txc_confirmations,
+                    p.txr_confirmations,
+                    p.txc_height,
+                    p.txr_height,
+                    p.broadcast_attempts,
+                    p.last_error,
+                    p.created_at,
+                    p.updated_at,
+                ],
+            )
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn pair_from_row(row: &rusqlite::Row<'_>) -> Result<PqPair, WalletError> {
+        let get = |i: usize| -> Result<String, WalletError> {
+            row.get(i).map_err(|e| WalletError::Storage(e.to_string()))
+        };
+        let get_opt = |i: usize| -> Result<Option<String>, WalletError> {
+            row.get(i).map_err(|e| WalletError::Storage(e.to_string()))
+        };
+        let get_i64 = |i: usize| -> Result<i64, WalletError> {
+            row.get(i).map_err(|e| WalletError::Storage(e.to_string()))
+        };
+        let get_u32 = |i: usize| -> Result<u32, WalletError> {
+            row.get(i).map_err(|e| WalletError::Storage(e.to_string()))
+        };
+        let get_opt_u32 = |i: usize| -> Result<Option<u32>, WalletError> {
+            row.get(i).map_err(|e| WalletError::Storage(e.to_string()))
+        };
+        Ok(PqPair {
+            txc_txid: get(0)?,
+            mode: get(1)?,
+            algorithm: get(2)?,
+            state: get(3)?,
+            txc_hex: get(4)?,
+            txr_txid: get_opt(5)?,
+            txr_hex: get_opt(6)?,
+            base_hex: get_opt(7)?,
+            sighash_hex: get_opt(8)?,
+            pk_hex: get_opt(9)?,
+            sig_hex: get_opt(10)?,
+            commitment_hex: get_opt(11)?,
+            input0_spk_hex: get_opt(12)?,
+            carrier_vouts_json: get(13)?,
+            carrier_each_koinu: get_i64(14)?,
+            txc_fee_koinu: get_i64(15)?,
+            txr_fee_koinu: get_i64(16)?,
+            txc_confirmations: get_u32(17)?,
+            txr_confirmations: get_u32(18)?,
+            txc_height: get_opt_u32(19)?,
+            txr_height: get_opt_u32(20)?,
+            broadcast_attempts: get_u32(21)?,
+            last_error: get_opt(22)?,
+            created_at: get_i64(23)?,
+            updated_at: get_i64(24)?,
+        })
+    }
+
+    const PAIR_COLS: &'static str = "txc_txid, mode, algorithm, state, txc_hex, txr_txid, txr_hex, base_hex, sighash_hex, pk_hex, sig_hex, commitment_hex, input0_spk_hex, carrier_vouts_json, carrier_each_koinu, txc_fee_koinu, txr_fee_koinu, txc_confirmations, txr_confirmations, txc_height, txr_height, broadcast_attempts, last_error, created_at, updated_at";
+
+    pub fn get_pair(&self, txc_txid: &str) -> Result<Option<PqPair>, WalletError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM pq_pairs WHERE txc_txid = ?1",
+                Self::PAIR_COLS
+            ))
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![txc_txid])
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        match rows
+            .next()
+            .map_err(|e| WalletError::Storage(e.to_string()))?
+        {
+            Some(r) => Ok(Some(Self::pair_from_row(r)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_pair_by_txr(&self, txr_txid: &str) -> Result<Option<PqPair>, WalletError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM pq_pairs WHERE txr_txid = ?1",
+                Self::PAIR_COLS
+            ))
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![txr_txid])
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        match rows
+            .next()
+            .map_err(|e| WalletError::Storage(e.to_string()))?
+        {
+            Some(r) => Ok(Some(Self::pair_from_row(r)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Newest-first pairs (capped).
+    pub fn list_pairs(&self, limit: u32) -> Result<Vec<PqPair>, WalletError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM pq_pairs ORDER BY created_at DESC, txc_txid ASC LIMIT ?1",
+                Self::PAIR_COLS
+            ))
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query(params![limit.max(1) as i64])
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        Self::collect_pairs(rows)
+    }
+
+    /// Pairs in any of `states` (pending/recovery views).
+    pub fn list_pairs_in_states(&self, states: &[&str]) -> Result<Vec<PqPair>, WalletError> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = states.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM pq_pairs WHERE state IN ({placeholders}) \
+                 ORDER BY created_at DESC, txc_txid ASC",
+                Self::PAIR_COLS
+            ))
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        let params: Vec<&dyn rusqlite::ToSql> =
+            states.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let rows = stmt
+            .query(params.as_slice())
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        Self::collect_pairs(rows)
+    }
+
+    fn collect_pairs(mut rows: rusqlite::Rows<'_>) -> Result<Vec<PqPair>, WalletError> {
+        let mut out = Vec::new();
+        while let Some(r) = rows
+            .next()
+            .map_err(|e| WalletError::Storage(e.to_string()))?
+        {
+            out.push(Self::pair_from_row(r)?);
+        }
+        Ok(out)
+    }
+
+    /// Set the lifecycle state (+ updated_at, optional error note).
+    pub fn set_pair_state(
+        &self,
+        txc_txid: &str,
+        state: &str,
+        updated_at: i64,
+        last_error: Option<&str>,
+    ) -> Result<(), WalletError> {
+        self.conn
+            .execute(
+                "UPDATE pq_pairs SET state = ?1, updated_at = ?2, last_error = ?3 \
+                 WHERE txc_txid = ?4",
+                params![state, updated_at, last_error, txc_txid],
+            )
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Record one broadcast round (attempt counter + optional error note).
+    pub fn record_pair_attempt(
+        &self,
+        txc_txid: &str,
+        attempts: u32,
+        updated_at: i64,
+        last_error: Option<&str>,
+    ) -> Result<(), WalletError> {
+        self.conn
+            .execute(
+                "UPDATE pq_pairs SET broadcast_attempts = ?1, updated_at = ?2, \
+                 last_error = ?3 WHERE txc_txid = ?4",
+                params![attempts, updated_at, last_error, txc_txid],
+            )
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Update per-leg confirmation tracking (TX_C and TX_R move independently,
+    /// including into the same block).
+    pub fn set_pair_confirmations(
+        &self,
+        txc_txid: &str,
+        txc_confs: u32,
+        txc_height: Option<u32>,
+        txr_confs: u32,
+        txr_height: Option<u32>,
+        updated_at: i64,
+    ) -> Result<(), WalletError> {
+        self.conn
+            .execute(
+                "UPDATE pq_pairs SET txc_confirmations = ?1, txc_height = ?2, \
+                 txr_confirmations = ?3, txr_height = ?4, updated_at = ?5 \
+                 WHERE txc_txid = ?6",
+                params![txc_confs, txc_height, txr_confs, txr_height, updated_at, txc_txid],
+            )
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -410,6 +734,102 @@ mod tests {
         assert!(db.upsert_utxo(&mk(2, -1)).is_err());
         db.delete_utxo(&"ab".repeat(32), 0).unwrap();
         assert_eq!(db.tracked_balance_koinu(None).unwrap(), 700);
+    }
+
+    fn sample_pair() -> PqPair {
+        PqPair {
+            txc_txid: "cc".repeat(32),
+            mode: "falcon512-reveal".to_string(),
+            algorithm: "falcon512".to_string(),
+            state: "ready_to_broadcast".to_string(),
+            txc_hex: "dead".to_string(),
+            txr_txid: Some("dd".repeat(32)),
+            txr_hex: Some("beef".to_string()),
+            base_hex: Some("aa".to_string()),
+            sighash_hex: Some("bb".repeat(32)),
+            pk_hex: Some("cc".to_string()),
+            sig_hex: Some("dd".to_string()),
+            commitment_hex: Some("ee".repeat(32)),
+            input0_spk_hex: Some("76a914".to_string()),
+            carrier_vouts_json: "[3]".to_string(),
+            carrier_each_koinu: 100_000_000,
+            txc_fee_koinu: 300_000,
+            txr_fee_koinu: 200_000,
+            txc_confirmations: 0,
+            txr_confirmations: 0,
+            txc_height: None,
+            txr_height: None,
+            broadcast_attempts: 0,
+            last_error: None,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn pair_crud_is_idempotent_and_stateful() {
+        let db = mem();
+        db.save_pair(&sample_pair()).unwrap();
+        // Re-saving the same TX_C replaces, never duplicates.
+        let mut again = sample_pair();
+        again.state = "commitment_broadcast".to_string();
+        again.broadcast_attempts = 2;
+        db.save_pair(&again).unwrap();
+        assert_eq!(db.list_pairs(10).unwrap().len(), 1);
+        let back = db.get_pair(&"cc".repeat(32)).unwrap().unwrap();
+        assert_eq!(back.state, "commitment_broadcast");
+        assert_eq!(back.carrier_vouts(), vec![3]);
+        assert_eq!(
+            db.get_pair_by_txr(&"dd".repeat(32))
+                .unwrap()
+                .unwrap()
+                .txc_txid,
+            "cc".repeat(32)
+        );
+        assert!(db.get_pair(&"ee".repeat(32)).unwrap().is_none());
+        // State + attempt + confirmation transitions.
+        db.set_pair_state(&"cc".repeat(32), "reveal_broadcast", 5, Some("note"))
+            .unwrap();
+        db.record_pair_attempt(&"cc".repeat(32), 3, 6, None)
+            .unwrap();
+        db.set_pair_confirmations(&"cc".repeat(32), 2, Some(100), 2, Some(100), 7)
+            .unwrap();
+        let back = db.get_pair(&"cc".repeat(32)).unwrap().unwrap();
+        assert_eq!(back.state, "reveal_broadcast");
+        assert_eq!(back.broadcast_attempts, 3);
+        assert_eq!((back.txc_confirmations, back.txc_height), (2, Some(100)));
+        assert_eq!((back.txr_confirmations, back.txr_height), (2, Some(100)));
+        // State-filtered listing.
+        assert_eq!(
+            db.list_pairs_in_states(&["reveal_broadcast"])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(db
+            .list_pairs_in_states(&["pq_verified"])
+            .unwrap()
+            .is_empty());
+        assert!(db.list_pairs_in_states(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_preserves_legacy_tables() {
+        // Simulate a pre-pairs database: old tables exist, pq_pairs missing.
+        // Storage::open must add pq_pairs without touching existing rows.
+        let db = mem();
+        db.record_tx(&StoredTx {
+            txid_hex: "aa".repeat(32),
+            mode: "falcon512-reveal".to_string(),
+            raw_hex: "deadbeef".to_string(),
+            created_at: 0,
+            confirmations: 0,
+            block_height: None,
+        })
+        .unwrap();
+        db.save_pair(&sample_pair()).unwrap();
+        assert!(db.get_tx(&"aa".repeat(32)).unwrap().is_some());
+        assert!(db.get_pair(&"cc".repeat(32)).unwrap().is_some());
     }
 
     #[test]

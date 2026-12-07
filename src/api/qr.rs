@@ -118,16 +118,20 @@ fn gf_tables() -> ([u8; 512], [u8; 256]) {
     let mut exp = [0u8; 512];
     let mut log = [0u8; 256];
     let mut x: u16 = 1;
-    for i in 0..255 {
-        exp[i] = x as u8;
+    for (i, slot) in exp.iter_mut().enumerate().take(255) {
+        *slot = x as u8;
         log[x as usize] = i as u8;
         x <<= 1;
         if x & 0x100 != 0 {
             x ^= 0x11D;
         }
     }
-    for i in 255..512 {
-        exp[i] = exp[i - 255];
+    // Period-255 wraparound: slots 255..512 mirror slots 0..255 (the
+    // sequential original read freshly-written slots 255..256, which equal
+    // slots 0..1 — the modulo below reproduces exactly that).
+    let (head, tail) = exp.split_at_mut(255);
+    for (j, slot) in tail.iter_mut().enumerate() {
+        *slot = head[j % 255];
     }
     (exp, log)
 }
@@ -248,10 +252,11 @@ fn build_data_codewords(text: &[u8], capacity: usize) -> Vec<u8> {
     }
     // Terminator (up to 4 zeros), byte align, pad bytes.
     let cap_bits = capacity * 8;
-    for _ in 0..4.min(cap_bits.saturating_sub(bits.len())) {
-        bits.push(false);
-    }
-    while bits.len() % 8 != 0 {
+    bits.extend(std::iter::repeat_n(
+        false,
+        4.min(cap_bits.saturating_sub(bits.len())),
+    ));
+    while !bits.len().is_multiple_of(8) {
         bits.push(false);
     }
     let mut out: Vec<u8> = bits
@@ -440,10 +445,10 @@ fn penalty(modules: &[Vec<bool>]) -> u32 {
     let n = modules.len();
     let mut score = 0u32;
     // N1: runs of 5+ in rows and columns.
-    for y in 0..n {
+    for row in modules {
         let mut run = 1;
         for x in 1..n {
-            if modules[y][x] == modules[y][x - 1] {
+            if row[x] == row[x - 1] {
                 run += 1;
             } else {
                 if run >= 5 {
@@ -501,12 +506,12 @@ fn penalty(modules: &[Vec<bool>]) -> u32 {
         s
     };
     let mut col = vec![false; n];
-    for y in 0..n {
-        score += check(&modules[y]);
+    for row in modules {
+        score += check(row);
     }
     for x in 0..n {
-        for y in 0..n {
-            col[y] = modules[y][x];
+        for (slot, row) in col.iter_mut().zip(modules.iter()) {
+            *slot = row[x];
         }
         score += check(&col);
     }
@@ -530,7 +535,7 @@ fn interleave_blocks(
     exp: &[u8; 512],
     log: &[u8; 256],
 ) -> Vec<u8> {
-    assert!(blocks >= 1 && data.len() % blocks == 0);
+    assert!(blocks >= 1 && data.len().is_multiple_of(blocks));
     let block_len = data.len() / blocks;
     let mut ecc_blocks = Vec::with_capacity(blocks);
     for b in 0..blocks {
@@ -548,8 +553,8 @@ fn interleave_blocks(
         }
     }
     for i in 0..ecc_per_block {
-        for b in 0..blocks {
-            out.push(ecc_blocks[b][i]);
+        for block in &ecc_blocks {
+            out.push(block[i]);
         }
     }
     out

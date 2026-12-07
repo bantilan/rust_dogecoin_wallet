@@ -257,10 +257,7 @@ mod tests {
             Err(CryptoError::Unavailable(_))
         ));
         // But malformed inputs still short-circuit to false.
-        assert_eq!(
-            s.verify(&[0u8; 10], b"m", &[0u8; SIGNATURE_LEN]).unwrap(),
-            false
-        );
+        assert!(!s.verify(&[0u8; 10], b"m", &[0u8; SIGNATURE_LEN]).unwrap());
         assert!(hd_derive_pub(&[0u8; PUBLIC_KEY_LEN], &[0u8; 32], 0).is_err());
     }
 
@@ -278,7 +275,7 @@ mod tests {
         let msg = [0x3cu8; 32];
         let sig = s.sign(kp.sk.as_bytes(), &msg).unwrap();
         assert_eq!(sig.len(), SIGNATURE_LEN);
-        assert_eq!(s.verify(&kp.pk, &msg, &sig).unwrap(), true);
+        assert!(s.verify(&kp.pk, &msg, &sig).unwrap());
 
         let cc = [0x09u8; 32];
         let (csk, cpk) = hd_derive_priv(kp.sk.as_bytes(), &kp.pk, &cc, 0, false).unwrap();

@@ -132,9 +132,13 @@ pub struct BlockchainConfig {
     /// No default: the operator picks a server matching their network.
     #[serde(default)]
     pub electrum_url: Option<String>,
+    /// Dogechain base URL for the external PQ cross-check only (local
+    /// verification never depends on it). Default: https://dogechain.com.
+    #[serde(default)]
+    pub dogechain_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
     pub network: NetworkConfig,
@@ -246,18 +250,7 @@ impl Default for BlockchainConfig {
             core_rpc_user: default_rpc_user(),
             third_party_url: None,
             electrum_url: None,
-        }
-    }
-}
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            network: NetworkConfig::default(),
-            server: ServerConfig::default(),
-            wallet: WalletConfig::default(),
-            security: SecurityConfig::default(),
-            pqc: PqcConfig::default(),
-            blockchain: BlockchainConfig::default(),
+            dogechain_url: None,
         }
     }
 }

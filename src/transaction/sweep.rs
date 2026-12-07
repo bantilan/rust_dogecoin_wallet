@@ -79,7 +79,7 @@ mod tests {
     fn sweep_math_single_output_no_change() {
         let plan = build_sweep_tx(
             &[utxo(0, 1_000_000), utxo(1, 500_000)],
-            &vec![0xaa; 25],
+            &[0xaa; 25],
             100_000,
             TX_C_MIN_KOINU,
         )

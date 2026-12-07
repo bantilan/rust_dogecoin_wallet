@@ -63,3 +63,4 @@ default-members = ["."]
 
 [dev-dependencies]
 rxing = { version = "0.9.4", default-features = false, features = ["decoders", "encoders", "encoding_rs", "qrcode"] }
+tower = { version = "0.5", features = ["util"] }

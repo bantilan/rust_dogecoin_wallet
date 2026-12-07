@@ -209,6 +209,9 @@ pub fn parse_balance(v: &serde_json::Value) -> Result<(i64, i64), ChainError> {
     Ok((confirmed, unconfirmed))
 }
 
+/// Address snapshot: `(balance, script_pubkey, unspent entries, height)`.
+pub type AddressSnapshot = ((i64, i64), Vec<u8>, Vec<ElectrumUnspent>, u32);
+
 /// One `blockchain.scripthash.listunspent` entry, still address-agnostic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElectrumUnspent {
@@ -249,6 +252,35 @@ pub fn parse_unspent(e: &serde_json::Value) -> Result<ElectrumUnspent, ChainErro
         tx_hash: tx_hash.to_string(),
         tx_pos,
         value_koinu,
+        height,
+    })
+}
+
+/// One `blockchain.scripthash.get_history` entry. `height` ≤ 0 means
+/// unconfirmed (0 = mempool with unconfirmed parents, -1 = mempool).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxHistoryEntry {
+    pub tx_hash: String,
+    pub height: i64,
+}
+
+/// Parse one history entry. `tx_hash` must be 64 hex (display order).
+pub fn parse_history_entry(e: &serde_json::Value) -> Result<TxHistoryEntry, ChainError> {
+    let tx_hash = e
+        .get("tx_hash")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| ChainError::Parse("history.tx_hash missing".to_string()))?;
+    if tx_hash.len() != 64 || hex::decode(tx_hash).is_err() {
+        return Err(ChainError::Parse(
+            "history.tx_hash is not 64 hex".to_string(),
+        ));
+    }
+    let height = e
+        .get("height")
+        .and_then(|x| x.as_i64())
+        .ok_or_else(|| ChainError::Parse("history.height is not an integer".to_string()))?;
+    Ok(TxHistoryEntry {
+        tx_hash: tx_hash.to_string(),
         height,
     })
 }
@@ -338,7 +370,7 @@ fn transact(
         .map_err(|e| ChainError::Transport(format!("electrum write: {e}")))?;
     let mut reader = BufReader::new(&mut tls);
     let out = read_line_capped(&mut reader);
-    let _ = conn.send_close_notify();
+    conn.send_close_notify();
     out
 }
 
@@ -409,10 +441,7 @@ impl ElectrumClient {
 
     /// One-connection snapshot for an address: `(balance, spk, unspent, height)`.
     /// Preferred over separate calls (one TLS handshake instead of three).
-    pub fn live_snapshot(
-        &self,
-        address: &str,
-    ) -> Result<((i64, i64), Vec<u8>, Vec<ElectrumUnspent>, u32), ChainError> {
+    pub fn live_snapshot(&self, address: &str) -> Result<AddressSnapshot, ChainError> {
         let (spk, scripthash) = address_spk_and_scripthash(address, self.network)?;
         let mut calls: Vec<(&str, serde_json::Value)> = Vec::with_capacity(4);
         if self.network == Network::Mainnet {
@@ -485,6 +514,15 @@ impl ElectrumClient {
         address: &str,
     ) -> Result<(Vec<u8>, Vec<ElectrumUnspent>), ChainError> {
         let (spk, scripthash) = address_spk_and_scripthash(address, self.network)?;
+        Ok((spk, self.live_unspent_for_scripthash(&scripthash)?))
+    }
+
+    /// Listunspent for a raw scripthash (also serves non-P2PKH scripts such
+    /// as the shared P2SH carrier script, which address lookup refuses).
+    pub fn live_unspent_for_scripthash(
+        &self,
+        scripthash: &str,
+    ) -> Result<Vec<ElectrumUnspent>, ChainError> {
         let v = self.call(
             "blockchain.scripthash.listunspent",
             serde_json::json!([scripthash]),
@@ -492,8 +530,7 @@ impl ElectrumClient {
         let arr = v
             .as_array()
             .ok_or_else(|| ChainError::Parse("listunspent is not an array".to_string()))?;
-        let out: Result<Vec<ElectrumUnspent>, ChainError> = arr.iter().map(parse_unspent).collect();
-        Ok((spk, out?))
+        arr.iter().map(parse_unspent).collect()
     }
 
     /// Spendable UTXOs for a P2PKH address (scriptPubKey rebuilt from it).
@@ -511,6 +548,86 @@ impl ElectrumClient {
                 })
             })
             .collect()
+    }
+
+    /// History entries for a scripthash (oldest first on most servers).
+    pub fn live_history(&self, scripthash: &str) -> Result<Vec<TxHistoryEntry>, ChainError> {
+        let v = self.call(
+            "blockchain.scripthash.get_history",
+            serde_json::json!([scripthash]),
+        )?;
+        let arr = v
+            .as_array()
+            .ok_or_else(|| ChainError::Parse("get_history is not an array".to_string()))?;
+        arr.iter().map(parse_history_entry).collect()
+    }
+
+    /// Height of `txid` inside one scripthash history, or `None` when absent
+    /// or when the server refuses (e.g. ElectrumX `history too large` for
+    /// the shared carrier script — callers try the next scripthash).
+    fn height_in_history(&self, scripthash: &str, txid_hex: &str) -> Option<i64> {
+        match self.live_history(scripthash) {
+            Ok(entries) => entries
+                .iter()
+                .find(|e| e.tx_hash.eq_ignore_ascii_case(txid_hex))
+                .map(|e| e.height),
+            Err(_) => None,
+        }
+    }
+
+    /// Per-leg statuses for a commit/reveal pair with confirmation heights.
+    /// Heights resolve through the pair's OWN P2PKH scripts (input-0 script,
+    /// TX_C outputs, TX_R outputs) — never the shared carrier script, whose
+    /// history real servers refuse as `too large`. Legs found at no height
+    /// fall back to raw-tx presence (mempool) or unseen.
+    pub fn live_pair_statuses(
+        &self,
+        txc_hex: &str,
+        txr_hex: Option<&str>,
+        input0_spk: &[u8],
+    ) -> Result<(super::TxStatus, Option<super::TxStatus>), ChainError> {
+        use super::TxStatus;
+        let status_of = |txid: &str, scripthashes: &[String]| -> Result<TxStatus, ChainError> {
+            for sh in scripthashes {
+                match self.height_in_history(sh, txid) {
+                    Some(h) if h > 0 => {
+                        return Ok(TxStatus::Mined {
+                            block_height: h as u32,
+                        })
+                    }
+                    Some(_) => return Ok(TxStatus::Mempool),
+                    None => continue,
+                }
+            }
+            match self.live_raw_tx(txid)? {
+                Some(_) => Ok(TxStatus::Mempool),
+                None => Ok(TxStatus::Unseen),
+            }
+        };
+        let txc_raw = hex::decode(txc_hex)
+            .map_err(|_| ChainError::Parse("stored TX_C is not hex".to_string()))?;
+        let txc = crate::transaction::parse_legacy(&txc_raw)
+            .map_err(|e| ChainError::Parse(format!("stored TX_C: {e}")))?;
+        let txc_txid = txc.txid_hex();
+        let mut txc_sh = vec![scripthash_hex(input0_spk)];
+        txc_sh.extend(txc.vout.iter().map(|o| scripthash_hex(&o.script_pubkey)));
+        let txc_status = status_of(&txc_txid, &txc_sh)?;
+        let txr_status = match txr_hex {
+            Some(hex_str) => {
+                let raw = hex::decode(hex_str)
+                    .map_err(|_| ChainError::Parse("stored TX_R is not hex".to_string()))?;
+                let txr = crate::transaction::parse_legacy(&raw)
+                    .map_err(|e| ChainError::Parse(format!("stored TX_R: {e}")))?;
+                let sh: Vec<String> = txr
+                    .vout
+                    .iter()
+                    .map(|o| scripthash_hex(&o.script_pubkey))
+                    .collect();
+                Some(status_of(&txr.txid_hex(), &sh)?)
+            }
+            None => None,
+        };
+        Ok((txc_status, txr_status))
     }
 
     /// Raw tx hex by display txid, or `None` when the server has no such tx.
@@ -621,6 +738,11 @@ impl ChainProvider for ElectrumProvider {
         self.client
             .live_broadcast(&self.policy, raw_tx_hex, confirm)
     }
+
+    // NOTE: no tx_status override. Confirmation heights resolve through the
+    // pair's own scripts (see live_pair_statuses): the shared carrier
+    // script's history is refused as `too large` by real ElectrumX servers,
+    // so the default raw-presence check is the honest generic answer.
 }
 
 #[cfg(test)]
@@ -645,7 +767,7 @@ mod tests {
             }
         );
         // Loopback plaintext is allowed (own node, no privacy leak off-host).
-        assert!(parse_endpoint("tcp://127.0.0.1:50001").unwrap().tls == false);
+        assert!(!parse_endpoint("tcp://127.0.0.1:50001").unwrap().tls);
         assert!(parse_endpoint("tcp://localhost:50001").is_ok());
         assert!(parse_endpoint("tcp://[::1]:50001").is_ok());
         // Remote plaintext is refused, not warned about.
@@ -808,6 +930,28 @@ mod tests {
         assert_eq!(unspent[0].tx_hash, "cd".repeat(32));
         assert_eq!(spk.len(), 25);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn history_parser_accepts_mempool_and_mined() {
+        let mined = parse_history_entry(
+            &serde_json::json!({"tx_hash": "ab".repeat(32), "height": 6488607}),
+        )
+        .unwrap();
+        assert_eq!((mined.tx_hash, mined.height), ("ab".repeat(32), 6488607));
+        // Mempool heights (0/-1) parse; garbage rejected.
+        assert_eq!(
+            parse_history_entry(&serde_json::json!({"tx_hash": "ab".repeat(32), "height": -1}))
+                .unwrap()
+                .height,
+            -1
+        );
+        assert!(parse_history_entry(&serde_json::json!({"tx_hash": "zz", "height": 1})).is_err());
+        assert!(parse_history_entry(&serde_json::json!({"tx_hash": "ab".repeat(32)})).is_err());
+        // The shared carrier scripthash is stable (history anchor for pairs).
+        let sh = scripthash_hex(&crate::carrier::CARRIER_SPK);
+        assert_eq!(sh.len(), 64);
+        assert_eq!(sh, scripthash_hex(&crate::carrier::CARRIER_SPK));
     }
 
     #[test]

@@ -166,9 +166,9 @@ fn tampered_code_is_rejected() {
     let matrix = qr::encode(testnet.as_bytes()).unwrap();
     assert_eq!(matrix.version, 3);
     let mut damaged = matrix.clone();
-    for y in 12..22 {
-        for x in 12..22 {
-            damaged.modules[y][x] = false;
+    for row in damaged.modules.iter_mut().take(22).skip(12) {
+        for slot in row.iter_mut().take(22).skip(12) {
+            *slot = false;
         }
     }
     let (pixels, dim) = qr::render_pixels(&damaged, 4);
@@ -190,6 +190,6 @@ fn malformed_inputs_fail_cleanly() {
     let blank = vec![255u8; 200 * 200];
     assert!(rxing_decode(&blank, 200).is_err());
     // Oversize payload refused before encoding.
-    assert!(qr::encode(&vec![b'Q'; 85]).is_err());
-    assert!(qr::encode(&vec![b'Q'; 84]).is_ok());
+    assert!(qr::encode(&[b'Q'; 85]).is_err());
+    assert!(qr::encode(&[b'Q'; 84]).is_ok());
 }

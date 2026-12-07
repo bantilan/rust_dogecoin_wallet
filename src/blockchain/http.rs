@@ -302,7 +302,7 @@ fn exchange_for(
     let mut tls = rustls::Stream::new(&mut conn, &mut stream);
     let out = exchange(&mut tls, request);
     // Best-effort close_notify; ignore errors (response already received).
-    let _ = conn.send_close_notify();
+    conn.send_close_notify();
     out
 }
 

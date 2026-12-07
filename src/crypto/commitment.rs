@@ -111,7 +111,7 @@ mod tests {
         )
         .unwrap();
         assert!(verify_commitment(&pk, &sig, &expected));
-        assert!(!verify_commitment(&pk, &vec![0xa6u8; 64], &expected));
+        assert!(!verify_commitment(&pk, &[0xa6u8; 64], &expected));
     }
 
     /// Real mainnet OP_RETURN scripts (Stage-1 research, prior result 1):

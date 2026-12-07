@@ -9,6 +9,7 @@
 
 pub mod commit;
 pub mod fees;
+pub mod pair;
 pub mod reveal;
 pub mod sighash;
 pub mod sign;

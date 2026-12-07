@@ -61,6 +61,7 @@ document.querySelectorAll("#nav button").forEach(function (b) {
     if (b.dataset.page === "sweep") loadSweepAddrs();
     if (b.dataset.page === "receive") loadReceive();
     if (b.dataset.page === "pqkeys") loadPqKeys();
+    if (b.dataset.page === "pairs") loadPqPending();
     if (b.dataset.page === "explorer") loadTxList();
     if (b.dataset.page === "settings") loadSettings();
     if (b.dataset.page === "dashboard") loadDashboard();
@@ -78,6 +79,7 @@ async function boot() {
     badge.classList.toggle("mainnet", S.network === "mainnet");
     $("bc-net").textContent = S.network;
     $("sweep-bc-net").textContent = S.network;
+    $("pair-bc-net").textContent = S.network;
     // Recipient hint follows the active network (validation is server-side).
     $("send-to").placeholder = S.network === "mainnet" ? "mainnet address (D…)" :
       S.network === "regtest" ? "regtest address" : "testnet address (m/n…)";
@@ -356,16 +358,18 @@ $("send-build-btn").addEventListener("click", async function () {
       "<span class='mono'>" + esc((d.txc_hex || "").slice(0, 120)) + "…</span>";
     if (d.reveal) {
       html += "<br><b>TX_R</b> <span class='mono'>" + esc(d.reveal.txr_txid) + "</span>" +
-        " (fee " + esc(d.reveal.fee_koinu) + " koinu)";
+        " (fee " + esc(d.reveal.fee_koinu) + " koinu, " + esc(d.reveal.size_bytes) + " bytes)";
     }
     if (d.commitment_hex) {
       html += "<br><b>commitment</b> <span class='mono'>" + esc(d.commitment_hex) + "</span>" +
         " (" + esc(d.algorithm) + ", pk " + esc(d.pk_len) + "B, sig " + esc(d.sig_len) + "B, " +
-        esc(d.parts) + " part(s))";
+        esc(d.parts) + " part(s), state " + esc(d.pair_state) + ")" +
+        "<br><b>total fee</b> " + esc(d.total_fee_koinu) + " koinu (" + esc(koinuToDoge(d.total_fee_koinu)) + ")";
     }
     html += "<br><span class='hint'>" + esc(d.broadcast.hint) + "</span>";
     setMsg("send-built", html, "");
-    $("bc-txid").value = d.txc_txid; // convenience; TX_R broadcast separately
+    $("bc-txid").value = d.txc_txid; // single-tx box; pairs go via PQ Pairs → Broadcast pair
+    if ($("pair-txc")) $("pair-txc").value = d.txc_txid || "";
     loadDashboard();
   } catch (e) {
     setMsg("send-built", "Build failed: " + esc(e.message), "bad");
@@ -380,10 +384,158 @@ $("bc-btn").addEventListener("click", async function () {
   setMsg("bc-msg", "Broadcasting…");
   try {
     var d = await api("POST", "/api/send/broadcast", { txid: $("bc-txid").value.trim(), confirm: true });
+    var warns = (d.warnings || []).map(function (w) {
+      return "<br><b class='bad'>Warning:</b> " + esc(w);
+    }).join("");
     setMsg("bc-msg", "Broadcast accepted: <span class='mono'>" + esc(d.txid) + "</span> (" +
-      esc(d.backend) + "). " + esc(d.note), "ok");
+      esc(d.backend) + "). " + esc(d.note) + warns, "ok");
   } catch (e) {
     setMsg("bc-msg", "Broadcast refused/failed: " + esc(e.message), "bad");
+  }
+});
+
+// --- pq pairs ---------------------------------------------------------------
+function pairStateBadge(state) {
+  var cls = (state === "pq_verified") ? "ok" :
+    (state === "reveal_failed" || state === "commitment_mismatch" ||
+     state === "pq_signature_invalid" || state === "carrier_spent_unexpectedly") ? "bad" : "";
+  return "<span class='" + cls + "'>" + esc(state) + "</span>";
+}
+
+async function loadPqPending() {
+  if (!S.wallet) {
+    $("pairs-list").innerHTML = "<p class='hint'>Log in first.</p>";
+    return;
+  }
+  setMsg("pairs-msg", "Loading…");
+  try {
+    var d = await api("GET", "/api/pq/pending");
+    setMsg("pairs-msg", (d.count || 0) + " pending pair(s).");
+    var rows = (d.pending || []).map(function (p) {
+      return "<tr><td><a href='#' data-txc='" + esc(p.txc_txid) + "' class='pair-open mono'>" +
+        esc(p.txc_txid.slice(0, 20)) + "…</a></td><td class='mono'>" +
+        (p.txr_txid ? esc(p.txr_txid.slice(0, 20)) + "…" : "—") + "</td><td>" +
+        esc(p.algorithm) + "</td><td>" + pairStateBadge(p.state) + "</td><td>" +
+        esc(p.txc_confirmations) + " / " + esc(p.txr_confirmations) + "</td><td>" +
+        esc(p.next_action) + "</td></tr>";
+    }).join("");
+    $("pairs-list").innerHTML = "<table><tr><th>TX_C</th><th>TX_R</th><th>algo</th>" +
+      "<th>state</th><th>conf C/R</th><th>next action</th></tr>" + rows + "</table>";
+    document.querySelectorAll(".pair-open").forEach(function (a) {
+      a.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        $("pair-txc").value = a.dataset.txc;
+        $("pair-btn").click();
+      });
+    });
+  } catch (e) {
+    setMsg("pairs-msg", "Pending failed: " + esc(e.message), "bad");
+  }
+}
+
+$("pairs-refresh").addEventListener("click", loadPqPending);
+
+$("pair-btn").addEventListener("click", async function () {
+  var txc = $("pair-txc").value.trim();
+  if (!txc) { setMsg("pair-msg", "Enter a TX_C txid first.", "bad"); return; }
+  setMsg("pair-msg", "Checking…");
+  $("pair-detail").innerHTML = "";
+  try {
+    var q = "/api/pq/status?txc_txid=" + encodeURIComponent(txc) +
+      "&refresh=" + ($("pair-refresh").checked ? "true" : "false") +
+      "&external=" + ($("pair-external").checked ? "true" : "false");
+    var d = await api("GET", q);
+    setMsg("pair-msg", "");
+    var doge = d.dogecoin_transaction || {};
+    var pq = d.post_quantum || {};
+    var local = pq.local || {};
+    var fees = d.fees || {};
+    var ext = d.external;
+    var extHtml = "";
+    if (ext && ext.available === true) {
+      extHtml = "<div class='kv'><dt>external (Dogechain)</dt><dd>" + esc(ext.status) +
+        " (commitment " + esc(ext.commitment_matched) + ", sig " + esc(ext.signature_verified) +
+        ")" + ((ext.discrepancies || []).length ?
+          "<br><b class='bad'>Discrepancies:</b> " + esc(ext.discrepancies.join(" | ")) : "") +
+        "</dd></div>";
+    } else if (ext && ext.available === false) {
+      extHtml = "<div class='kv'><dt>external</dt><dd>unavailable: " + esc(ext.note) + "</dd></div>";
+    }
+    var step1 = (doge.txc_confirmations || 0) > 0 ? "Confirmed (" + esc(doge.txc_confirmations) + ")" : "Unconfirmed";
+    var step2 = d.txr_txid ?
+      ((doge.txr_confirmations || 0) > 0 ? "Confirmed (" + esc(doge.txr_confirmations) + ")" : "Unconfirmed") :
+      "No TX_R stored";
+    $("pair-detail").innerHTML = "<div class='card'><h3>" + pairStateBadge(d.state) + "</h3>" +
+      "<div class='kv'><dt>mode</dt><dd>" + esc(d.mode) + "</dd>" +
+      "<dt>algorithm</dt><dd>" + esc(d.algorithm) + "</dd>" +
+      "<dt>TX_C</dt><dd><span class='mono'>" + esc(d.txc_txid) + "</span> " +
+      "<a href='" + esc(d.txc_explorer) + "' target='_blank' rel='noreferrer'>explorer</a></dd>" +
+      "<dt>TX_R</dt><dd>" + (d.txr_txid ? "<span class='mono'>" + esc(d.txr_txid) + "</span> " +
+        "<a href='" + esc(d.txr_explorer) + "' target='_blank' rel='noreferrer'>explorer</a>" : "—") + "</dd>" +
+      "<dt>Dogecoin TX_C</dt><dd>" + step1 + "</dd>" +
+      "<dt>Step 1 — Commitment</dt><dd>" + step1 + "</dd>" +
+      "<dt>Step 2 — Reveal</dt><dd>" + step2 + "</dd>" +
+      "<dt>Commitment</dt><dd class='mono'>" + esc(pq.commitment_hex || "—") + "</dd>" +
+      "<dt>Local PQ check</dt><dd>" + esc(local.local_status || "?") + " — " + esc(local.detail || "") + "</dd>" +
+      "<dt>PQ sizes</dt><dd>pk " + esc(local.pk_len) + "B, sig " + esc(local.sig_len) + "B</dd>" +
+      "<dt>Carriers</dt><dd>vouts " + esc(JSON.stringify(pq.carrier_vouts)) +
+      " × " + esc(pq.carrier_each_koinu) + " koinu</dd>" +
+      "<dt>Fees</dt><dd>TX_C " + esc(fees.txc_fee_koinu) + " + TX_R " + esc(fees.txr_fee_koinu) +
+      " = " + esc(fees.total_fee_koinu) + " koinu (" + esc(koinuToDoge(fees.total_fee_koinu)) + ")</dd>" +
+      "<dt>Attempts / error</dt><dd>" + esc(d.broadcast_attempts) +
+      (d.last_error ? " — <span class='bad'>" + esc(d.last_error) + "</span>" : "") + "</dd></div>" +
+      extHtml + "</div>";
+  } catch (e) {
+    setMsg("pair-msg", "Status failed: " + esc(e.message), "bad");
+  }
+});
+
+function pairBroadcastCall(path) {
+  var txc = $("pair-txc").value.trim();
+  if (!txc) { setMsg("pair-bc-msg", "Enter the TX_C txid in Pair detail first.", "bad"); return; }
+  if (!$("pair-bc-confirm").checked) {
+    setMsg("pair-bc-msg", "Tick the confirmation checkbox first.", "bad");
+    return;
+  }
+  setMsg("pair-bc-msg", "Broadcasting…");
+  api("POST", path, { txc_txid: txc, confirm: true }).then(function (d) {
+    var inner = d.broadcast || d;
+    var warns = ((d.broadcast && d.broadcast.warnings) || d.warnings || []).map(function (w) {
+      return "<br><b class='bad'>Warning:</b> " + esc(w);
+    }).join("");
+    setMsg("pair-bc-msg", (inner.ok === false ? "<b class='bad'>Partial/failed:</b> " + esc(inner.error) + "<br>" : "") +
+      "state <b>" + esc(inner.state) + "</b><br>" +
+      "TX_C " + esc(JSON.stringify(inner.txc || {})) + "<br>" +
+      "TX_R " + esc(JSON.stringify(inner.txr || inner.txr_txid || null)) + warns,
+      inner.ok === false ? "bad" : "ok");
+    loadPqPending();
+    loadDashboard();
+  }).catch(function (e) {
+    setMsg("pair-bc-msg", "Broadcast failed: " + esc(e.message), "bad");
+  });
+}
+
+$("pair-bc-btn").addEventListener("click", function () { pairBroadcastCall("/api/send/broadcast-pair"); });
+$("pair-retry-btn").addEventListener("click", function () { pairBroadcastCall("/api/pq/retry"); });
+
+$("adopt-btn").addEventListener("click", async function () {
+  var body = { txc_txid: $("adopt-txc").value.trim() };
+  if ($("adopt-txr").value.trim()) body.txr_txid = $("adopt-txr").value.trim();
+  if ($("adopt-spk").value.trim()) body.spk0_hex = $("adopt-spk").value.trim();
+  if (!body.txc_txid) { setMsg("adopt-msg", "Enter a TX_C txid first.", "bad"); return; }
+  setMsg("adopt-msg", "Adopting (offline)…");
+  try {
+    var d = await api("POST", "/api/pq/adopt", body);
+    var warns = (d.warnings || []).map(function (w) {
+      return "<br><span class='hint'>" + esc(w) + "</span>";
+    }).join("");
+    setMsg("adopt-msg", "Adopted as <b>" + esc(d.state) + "</b> (" + esc(d.algorithm) +
+      ", pk " + esc(d.pk_len) + "B, sig " + esc(d.sig_len) + "B). Local: " +
+      esc(d.local.local_status) + ".<br>Next: " + esc(d.next) + warns, "ok");
+    $("pair-txc").value = d.txc_txid;
+    loadPqPending();
+  } catch (e) {
+    setMsg("adopt-msg", "Adopt failed: " + esc(e.message), "bad");
   }
 });
 
@@ -738,7 +890,8 @@ async function loadSettings() {
       ["default PQ algo", d.default_algorithm], ["backend", d.backend],
       ["core RPC", d.core_rpc_url + " user " + d.core_rpc_user],
       ["third-party", d.third_party_url || "—"],
-      ["electrum", d.electrum_url || "—"]].map(function (r) {
+      ["electrum", d.electrum_url || "—"],
+      ["dogechain", d.dogechain_url || "default (https://dogechain.com)"]].map(function (r) {
         return "<dt>" + esc(r[0]) + "</dt><dd>" + esc(r[1]) + "</dd>";
       }).join("");
     $("settings-view").innerHTML = "<div class='kv'>" + rows + "</div><p class='hint'>" +
@@ -748,6 +901,7 @@ async function loadSettings() {
     $("set-rpcuser").value = d.core_rpc_user;
     $("set-tpurl").value = d.third_party_url || "";
     $("set-elurl").value = d.electrum_url || "";
+    $("set-dgurl").value = d.dogechain_url || "";
     $("set-txc").value = d.fees.tx_c_min_koinu;
     $("set-txr").value = d.fees.tx_r_per_kb_koinu;
     $("set-carrier").value = d.fees.carrier_output_koinu;
@@ -909,6 +1063,7 @@ $("set-save").addEventListener("click", async function () {
       core_rpc_user: $("set-rpcuser").value.trim(),
       third_party_url: $("set-tpurl").value.trim(),
       electrum_url: $("set-elurl").value.trim(),
+      dogechain_url: $("set-dgurl").value.trim(),
       tx_c_min_koinu: Number($("set-txc").value),
       tx_r_per_kb_koinu: Number($("set-txr").value),
       carrier_output_koinu: Number($("set-carrier").value),

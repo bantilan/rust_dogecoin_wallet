@@ -258,11 +258,11 @@ mod tests {
         assert_eq!(a.compact, b.compact);
         assert!(a.der.len() <= DER_SIG_MAX_LEN);
 
-        assert_eq!(verify_digest(&kp.pk, &digest, &a.der).unwrap(), true);
-        assert_eq!(verify_compact(&kp.pk, &digest, &a.compact).unwrap(), true);
+        assert!(verify_digest(&kp.pk, &digest, &a.der).unwrap());
+        assert!(verify_compact(&kp.pk, &digest, &a.compact).unwrap());
         // Trait entry points accept both encodings.
-        assert_eq!(scheme.verify(&kp.pk, &digest, &a.der).unwrap(), true);
-        assert_eq!(scheme.verify(&kp.pk, &digest, &a.compact).unwrap(), true);
+        assert!(scheme.verify(&kp.pk, &digest, &a.der).unwrap());
+        assert!(scheme.verify(&kp.pk, &digest, &a.compact).unwrap());
 
         // Wrong message / tampered signature must fail.
         let other = [0x22u8; 32];
@@ -283,15 +283,9 @@ mod tests {
     fn malformed_inputs_are_false_not_panic() {
         let scheme = EcdsaScheme;
         let digest = [0u8; 32];
-        assert_eq!(scheme.verify(&[], &digest, &[]).unwrap(), false);
-        assert_eq!(
-            scheme.verify(&[0u8; 33], &digest, &[0u8; 64]).unwrap(),
-            false
-        );
-        assert_eq!(
-            scheme.verify(&[0u8; 33], &[0u8; 31], &[0u8; 64]).unwrap(),
-            false
-        );
+        assert!(!(scheme.verify(&[], &digest, &[]).unwrap()));
+        assert!(!scheme.verify(&[0u8; 33], &digest, &[0u8; 64]).unwrap());
+        assert!(!scheme.verify(&[0u8; 33], &[0u8; 31], &[0u8; 64]).unwrap());
         assert!(sign_digest(&[0u8; 31], &digest).is_err());
         assert!(sign_digest(&[0u8; 32], &[0u8; 31]).is_err());
         // All-zero secret is not a valid key.

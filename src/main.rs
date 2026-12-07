@@ -512,10 +512,10 @@ fn main() -> Result<()> {
                         None => println!("{s}"),
                     }
                 }
-                "table" | _ => {
+                _ => {
                     println!(
-                        "{:<11} {:<28} {:>6} {:>10} {:>10}  {}",
-                        "algorithm", "op", "iters", "total_ms", "avg_us", "note"
+                        "{:<11} {:<28} {:>6} {:>10} {:>10}  note",
+                        "algorithm", "op", "iters", "total_ms", "avg_us"
                     );
                     for b in &samples {
                         println!(

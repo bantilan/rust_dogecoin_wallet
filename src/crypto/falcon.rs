@@ -142,12 +142,12 @@ mod tests {
         let msg = [0xabu8; 32];
         let sig = scheme.sign(kp.sk.as_bytes(), &msg).unwrap();
         assert!(!sig.is_empty() && sig.len() <= SIGNATURE_MAX_LEN);
-        assert_eq!(scheme.verify(&kp.pk, &msg, &sig).unwrap(), true);
+        assert!(scheme.verify(&kp.pk, &msg, &sig).unwrap());
 
         // Empty and long messages work too.
         for m in [vec![], vec![0x01; 1024]] {
             let s = scheme.sign(kp.sk.as_bytes(), &m).unwrap();
-            assert_eq!(scheme.verify(&kp.pk, &m, &s).unwrap(), true);
+            assert!(scheme.verify(&kp.pk, &m, &s).unwrap());
         }
     }
 
@@ -158,8 +158,8 @@ mod tests {
         let msg = b"dogecoin falcon test";
         let a = scheme.sign(kp.sk.as_bytes(), msg).unwrap();
         let b = scheme.sign(kp.sk.as_bytes(), msg).unwrap();
-        assert_eq!(scheme.verify(&kp.pk, msg, &a).unwrap(), true);
-        assert_eq!(scheme.verify(&kp.pk, msg, &b).unwrap(), true);
+        assert!(scheme.verify(&kp.pk, msg, &a).unwrap());
+        assert!(scheme.verify(&kp.pk, msg, &b).unwrap());
     }
 
     #[test]
@@ -184,9 +184,9 @@ mod tests {
         );
 
         // Truncated key / oversized sig are clean `false`.
-        assert_eq!(scheme.verify(&kp.pk[..100], &msg, &sig).unwrap(), false);
-        assert_eq!(scheme.verify(&kp.pk, &msg, &vec![0u8; 753]).unwrap(), false);
-        assert_eq!(scheme.verify(&kp.pk, &msg, &[]).unwrap(), false);
+        assert!(!(scheme.verify(&kp.pk[..100], &msg, &sig).unwrap()));
+        assert!(!(scheme.verify(&kp.pk, &msg, &vec![0u8; 753]).unwrap()));
+        assert!(!(scheme.verify(&kp.pk, &msg, &[]).unwrap()));
 
         // Wrong secret-key length is an error, not a panic.
         assert!(scheme.sign(&[0u8; 64], &msg).is_err());

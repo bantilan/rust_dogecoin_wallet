@@ -79,6 +79,7 @@ impl ApiState {
 
 /// JSON error with a status code. Messages are coarse and never include
 /// secrets (lengths/counts only where relevant).
+#[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     message: String,
@@ -116,6 +117,11 @@ impl ApiError {
         // Never leak internals; log server-side, return a coarse message.
         tracing::warn!("api internal error: {message}");
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+    }
+
+    /// The (already public-safe) message, for embedding in larger reports.
+    pub fn message(&self) -> &str {
+        &self.message
     }
 }
 
@@ -283,9 +289,17 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/settings", get(routes::settings_get))
         // Session + CSRF (mutating).
         .route("/api/pq/keygen", post(routes::pq_keygen))
+        .route("/api/pq/pending", get(routes::pq_pending))
+        .route("/api/pq/status", get(routes::pq_status))
+        .route("/api/pq/adopt", post(routes::pq_adopt))
+        .route("/api/pq/retry", post(routes::pq_retry))
         .route("/api/send/preview", post(routes::send_preview))
         .route("/api/send/build", post(routes::send_build))
         .route("/api/send/broadcast", post(routes::send_broadcast))
+        .route(
+            "/api/send/broadcast-pair",
+            post(routes::send_broadcast_pair),
+        )
         .route("/api/utxo/add", post(routes::utxo_add))
         .route("/api/utxo/remove", post(routes::utxo_remove))
         .route("/api/utxo/sync", post(routes::utxo_sync))

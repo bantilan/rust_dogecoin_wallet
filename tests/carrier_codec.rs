@@ -129,7 +129,7 @@ fn reassemble_rejects_missing_duplicate_mixed() {
     assert!(reassemble(&parts[1..]).is_err());
     assert!(reassemble(&[]).is_err());
     // Duplicate index.
-    let dup = vec![parts[0].clone(), parts[0].clone(), parts[2].clone()];
+    let dup = [parts[0].clone(), parts[0].clone(), parts[2].clone()];
     assert!(reassemble(&[
         dup[0].clone(),
         dup[1].clone(),

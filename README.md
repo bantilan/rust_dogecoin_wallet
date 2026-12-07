@@ -19,7 +19,9 @@ commit/reveal design.
    them in follow-up inputs → **TX_R** (1 part Falcon, 3 Dilithium, 24 Raccoon).
 4. Verifiers recompute the commitment and the sighash and PQ-verify offline.
 
-See [docs/MODES.md](docs/MODES.md) for the mode matrix and the honest gap list.
+See [docs/MODES.md](docs/MODES.md) for the mode matrix and the honest gap list,
+and [docs/PQ_RECOVERY.md](docs/PQ_RECOVERY.md) for the commit/reveal lifecycle,
+pair recovery, and test instructions.
 
 ## Requirements
 
@@ -102,7 +104,10 @@ test suite asserts the refusal paths and never broadcasts on mainnet.
 ## Tests
 
 ```bash
-cargo test            # unit (105) + integration (68) — all offline, ~1 s
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets   # all offline; no mainnet broadcast
+cargo build --release
 ```
 
 Integration suites in `tests/`: per-algorithm keygen/sign/verify +
@@ -112,8 +117,12 @@ create/reconstruct incl. max sizes and malformed data (`carrier_codec`), fee
 floors + UTXO selection (`fees_utxo`), mainnet/testnet/regtest addresses
 (`addresses`), AEAD encrypt/decrypt + storage + backup restore
 (`wallet_storage`), TX_C+TX_R end-to-end + broadcast gates
-(`commit_reveal`), and known mainnet PQ vectors as offline regression with
-no broadcast (`mainnet_vectors`).
+(`commit_reveal`), known mainnet PQ vectors as offline regression with
+no broadcast (`mainnet_vectors`), the Dogechain-verified reference pair +
+the wallet's own pair as byte-exact offline fixtures (`pq_reference`), and
+the full pair lifecycle — adoption, sequenced broadcast, retries,
+same-block confirmation, reorgs, recovery, and an end-to-end HTTP flow
+(`pq_lifecycle`).
 
 ## Phase-1 limits (read before trusting anything)
 
@@ -150,17 +159,18 @@ src/
   config.rs          testnet-default config + dual mainnet opt-in
   crypto/            ECDSA + Falcon-512 + Dilithium2 + Raccoon-G-44 backends
   wallet/            Argon2id KDF, AEAD seal, addresses, derivation
-  storage/           SQLite wallets/addresses/utxos/txs + encrypted backups
-  transaction/       templates, fees, UTXO selection, sighash, sign, TX_C/TX_R
+  storage/           SQLite wallets/addresses/utxos/txs/pq_pairs + encrypted backups
+  transaction/       templates, fees, UTXO selection, sighash, sign, TX_C/TX_R, pair lifecycle
   carrier/           P2SH chunk codec + reveal scriptSig parse/reassemble
-  blockchain/        Mock / Core-RPC / P2P-stub / third-party + broadcast gates
+  blockchain/        Mock / Core-RPC / Electrum / P2P-stub / third-party + gates, retries, Dogechain check
   verification/      8-status commitment/reveal verifier (offline)
   benchmark/         real Instant timings, JSON + CSV export
   api/               Axum routes + session/CSRF auth + QR SVG
   ffi/               raw libdogecoin C bindings (linked only when installed)
-static/              single-page UI (vanilla JS, 8 tabs, honesty banner)
-tests/               9 integration suites (68 tests, all offline)
-docs/MODES.md        mode matrix + fee floors + known gaps
+static/              single-page UI (vanilla JS, 9 tabs incl. PQ Pairs, honesty banner)
+tests/               11 integration suites incl. pq_reference + pq_lifecycle (all offline)
+docs/MODES.md        mode matrix + fee floors + lifecycle states + known gaps
+docs/PQ_RECOVERY.md  root cause, recovery steps, new-transaction test plan
 install.sh build.sh run.sh   native deps / build / serve wrappers
 nginx-module/        nginx dynamic module (same API+UI in-process; see its README)
 ```

@@ -57,3 +57,6 @@ core_rpc_user = "dogecoinrpc"
 # network (a wrong-network server would show wrong balances on testnet).
 # Public mainnet example (verified 2026-12-06, treat data as untrusted):
 # electrum_url = "ssl://dogecoin.stackwallet.com:50022"
+# Dogechain base URL for the external PQ cross-check only (the local
+# verifier never depends on it; default https://dogechain.com).
+# dogechain_url = "https://dogechain.com"

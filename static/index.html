@@ -15,6 +15,7 @@
     <button data-page="send">Send</button>
     <button data-page="receive">Receive</button>
     <button data-page="pqkeys">PQ Keys</button>
+    <button data-page="pairs">PQ Pairs</button>
     <button data-page="explorer">Explorer</button>
     <button data-page="verify">Verify</button>
     <button data-page="benchmark">Benchmark</button>
@@ -155,6 +156,46 @@
     <div class="card"><h3>Session keys</h3><div id="pqkeys-table"></div></div>
   </section>
 
+  <section id="page-pairs" class="page">
+    <h2>PQ Pairs (commit + reveal tracking)</h2>
+    <p class="hint">Payment confirmation (classical Dogecoin layer) and post-quantum verification (supplementary, not consensus-enforced) are tracked separately. Carrier outputs are publicly spendable until TX_R confirms.</p>
+    <div class="card">
+      <h3>Pending pairs</h3>
+      <div class="row"><button id="pairs-refresh">Refresh pending</button></div>
+      <div id="pairs-msg" class="msg"></div>
+      <div id="pairs-list"></div>
+    </div>
+    <div class="card">
+      <h3>Pair detail</h3>
+      <div class="row">
+        <input id="pair-txc" size="70" placeholder="TX_C txid (64 hex)">
+        <label class="confirm"><input id="pair-refresh" type="checkbox" checked> refresh from backend</label>
+        <label class="confirm"><input id="pair-external" type="checkbox"> Dogechain cross-check</label>
+        <button id="pair-btn" class="primary">Check status</button>
+      </div>
+      <div id="pair-msg" class="msg"></div>
+      <div id="pair-detail"></div>
+    </div>
+    <div class="card">
+      <h3>Broadcast pair (TX_C then TX_R, in sequence)</h3>
+      <label class="confirm"><input id="pair-bc-confirm" type="checkbox"> I confirm broadcasting BOTH legs of the pair above on <span id="pair-bc-net">testnet</span>.</label>
+      <div class="row"><button id="pair-bc-btn" class="danger">Broadcast pair</button>
+      <button id="pair-retry-btn">Retry missing legs</button></div>
+      <div id="pair-bc-msg" class="msg"></div>
+    </div>
+    <div class="card">
+      <h3>Adopt a pre-tracking pair (offline recovery)</h3>
+      <div class="row">
+        <input id="adopt-txc" size="70" placeholder="TX_C txid (64 hex)">
+        <input id="adopt-txr" size="70" placeholder="TX_R txid (optional pin)">
+        <input id="adopt-spk" size="70" placeholder="input-0 spk hex (optional)">
+        <button id="adopt-btn" class="primary">Adopt</button>
+      </div>
+      <p class="hint">Links already-stored TX_C/TX_R rows into a tracked pair. Reuses the original bytes; never re-signs. Broadcasts nothing.</p>
+      <div id="adopt-msg" class="msg"></div>
+    </div>
+  </section>
+
   <section id="page-explorer" class="page">
     <h2>Explorer (local db + provider + pasted raw)</h2>
     <div class="card">
@@ -252,6 +293,7 @@
         <label>Core RPC user <input id="set-rpcuser" size="20"></label>
         <label>Third-party URL (empty clears) <input id="set-tpurl" size="30"></label>
         <label>Electrum URL, ssl://host:port (empty clears) <input id="set-elurl" size="30" placeholder="ssl://dogecoin.stackwallet.com:50022"></label>
+        <label>Dogechain URL for PQ cross-check (empty = default) <input id="set-dgurl" size="30" placeholder="https://dogechain.com"></label>
         <label>TX_C min (koinu) <input id="set-txc" inputmode="numeric"></label>
         <label>TX_R per-KB (koinu) <input id="set-txr" inputmode="numeric"></label>
         <label>Carrier output (koinu) <input id="set-carrier" inputmode="numeric"></label>

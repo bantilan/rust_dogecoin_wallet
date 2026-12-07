@@ -246,7 +246,7 @@ pub fn reassemble(parts: &[CarrierPart]) -> Result<(Vec<u8>, Vec<u8>), CarrierEr
         )));
     }
     let mut full = Vec::new();
-    for (_, p) in &by_index {
+    for p in by_index.values() {
         full.extend_from_slice(&p.data());
     }
     if full.len() < first.full_len {

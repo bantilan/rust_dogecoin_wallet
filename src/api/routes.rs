@@ -21,20 +21,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::auth::{login_cookie, logout_cookie, now_unix, AuthSession, Authed};
 use crate::api::{api_json, ApiError, ApiState, HONESTY, STAGE};
+use crate::blockchain::dogechain;
 use crate::blockchain::{
-    electrum::ElectrumProvider, BroadcastConfirm, BroadcastPolicy, ChainProvider, CoreRpcProvider,
-    MockProvider, P2pProvider, ThirdPartyProvider,
+    broadcast_with_retry, electrum::ElectrumProvider, BroadcastConfirm, BroadcastPolicy,
+    BroadcastReceipt, ChainProvider, CoreRpcProvider, MockProvider, P2pProvider, RetryPolicy,
+    ThirdPartyProvider, TxStatus,
 };
 use crate::carrier::{expected_parts, parse_part_scriptsig, reassemble, CARRIER_SPK};
 use crate::crypto::commitment::{self, OPRETURN_PREFIX, OPRETURN_SCRIPT_LEN};
 use crate::crypto::{Algorithm, ALL_ALGORITHMS};
-use crate::storage::{Storage, StoredTx, StoredUtxo};
-use crate::transaction::fees::{
-    check_carrier_output, check_tx_c_fee, check_tx_r_fee, required_tx_r_fee,
-};
+use crate::storage::{PqPair, Storage, StoredTx, StoredUtxo};
+use crate::transaction::fees::{check_carrier_output, check_tx_c_fee, required_tx_r_fee};
+use crate::transaction::pair::{PqState, PENDING_STATES};
 use crate::transaction::sighash::{sighash32, SIGHASH_ALL};
 use crate::transaction::utxo::{select_utxos, Selection, Utxo};
-use crate::transaction::{parse_legacy, TxMode, TxOut, TxTemplate};
+use crate::transaction::{parse_legacy, TxError, TxMode, TxOut, TxTemplate};
 use crate::verification::{verify_commitment_only, verify_full_reveal, VerificationStatus};
 use crate::wallet::{self, KdfParams, Wallet};
 
@@ -129,7 +130,7 @@ fn algo_info(a: Algorithm) -> AlgoInfo {
         sk_len: s.secret_key_len(),
         sig_exact: s.signature_len_exact(),
         sig_max: s.signature_len_max(),
-        commit_tag: a.commit_tag().map(|t| hex::encode(t)),
+        commit_tag: a.commit_tag().map(hex::encode),
         carrier_tag8: a
             .carrier_tag8()
             .map(|t| String::from_utf8_lossy(t).into_owned()),
@@ -823,23 +824,21 @@ pub struct BuildReq {
 }
 
 /// ECDSA-sign every input of `tx` with wallet-derived keys. `input_spks` is
-/// the spent script per input (from the selected UTXOs).
+/// the spent script per input (from the selected UTXOs). Returns plain
+/// strings so both API handlers and the pair lifecycle (which needs
+/// [`crate::transaction::TxError`]) can map failures.
 fn sign_all_inputs(
     tx: &mut TxTemplate,
     session: &crate::api::auth::Session,
     network: crate::config::Network,
     input_spks: &[Vec<u8>],
-) -> Result<(), ApiError> {
+) -> Result<(), String> {
     for (i, spk) in input_spks.iter().enumerate() {
         let index = find_owned_index(&session.seed, network, spk).ok_or_else(|| {
-            ApiError::bad_request(&format!(
-                "input {i} spends an output this wallet cannot sign (unknown derivation index)"
-            ))
+            format!("input {i} spends an output this wallet cannot sign (unknown derivation index)")
         })?;
-        let sk = wallet::derive_ecdsa_sk(&session.seed, index)
-            .map_err(|e| ApiError::internal(&e.to_string()))?;
-        crate::transaction::sign::sign_p2pkh_input(tx, i, spk, &sk)
-            .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+        let sk = wallet::derive_ecdsa_sk(&session.seed, index).map_err(|e| e.to_string())?;
+        crate::transaction::sign::sign_p2pkh_input(tx, i, spk, &sk).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -919,7 +918,8 @@ pub async fn send_build(
     // Standard: sign inputs, store, done.
     if pq_algo.is_none() {
         let mut tx = funded.base.clone();
-        sign_all_inputs(&mut tx, &session, state.network, &input_spks)?;
+        sign_all_inputs(&mut tx, &session, state.network, &input_spks)
+            .map_err(|e| ApiError::bad_request(&e))?;
         let txid = tx.txid_hex();
         let raw_hex = hex::encode(tx.serialize());
         db.record_tx(&StoredTx {
@@ -949,7 +949,10 @@ pub async fn send_build(
         ));
     }
 
-    // PQ path: sighash TX_BASE -> PQ-sign -> commit -> TX_C -> ECDSA-sign.
+    // PQ path: sign ONCE (Falcon is randomized — the measured signature
+    // bytes are reused below, never re-signed), then run the ordered
+    // lifecycle: local PQ-verify -> commit -> TX_C -> ECDSA-sign -> TX_R
+    // over the final outpoints -> joint local verification.
     let key = pq_key.expect("pq mode has key");
     let algo = key.algorithm;
     let scheme = crate::crypto::scheme(algo);
@@ -961,21 +964,34 @@ pub async fn send_build(
         .await
         .map_err(|e| ApiError::internal(&format!("pq sign task: {e}")))?
         .map_err(|e| ApiError::bad_request(&e.to_string()))?;
-    let commit = commitment::commitment32(&key.pk, &pq_sig);
     let actual_parts: usize = if mode.wants_reveal() {
         expected_parts(key.pk.len() + pq_sig.len()) as usize
     } else {
         0
     };
-    let (mut txc, opreturn) = crate::transaction::commit::build_commit_tx(
+    let dest_spk = match funded.change_spk.clone() {
+        Some(s) => s,
+        None => {
+            Wallet::address_at(&session.seed, state.network, 0)
+                .map_err(|e| ApiError::internal(&e.to_string()))?
+                .script_pubkey
+        }
+    };
+    let network = state.network;
+    let prepared = crate::transaction::pair::build_prepared_pair(
         &funded.base,
         algo,
-        &commit,
+        &key.pk,
+        |_| Ok(pq_sig.clone()),
+        &input_spks[0],
+        |tx| sign_all_inputs(tx, &session, network, &input_spks).map_err(TxError::Sign),
         actual_parts,
         carrier_each,
+        cfg.wallet.tx_r_per_kb_koinu,
+        dest_spk,
     )
     .map_err(|e| ApiError::bad_request(&e.to_string()))?;
-    sign_all_inputs(&mut txc, &session, state.network, &input_spks)?;
+    let txc = prepared.txc.clone();
     let txc_txid = txc.txid_hex();
     let txc_hex = hex::encode(txc.serialize());
     db.record_tx(&StoredTx {
@@ -988,89 +1004,96 @@ pub async fn send_build(
     })
     .map_err(|e| ApiError::internal(&e.to_string()))?;
 
-    // Reveal: sweep carrier outputs back to ourselves minus the per-KB fee.
+    // Reveal leg (TX_R over the FINAL TX_C outpoints) + pair persistence.
+    // Both legs are stored BEFORE any broadcast so a restart can resume.
     let mut txr_json = serde_json::json!(null);
-    let mut txr_fee = 0i64;
-    if mode.wants_reveal() {
-        let txc_serial = crate::transaction::txid_hex_to_serial(&txc_txid)
+    let (txr_txid_opt, txr_hex_opt) = match prepared.txr.clone() {
+        Some(txr) => {
+            let txr_txid = txr.txid_hex();
+            let txr_hex = hex::encode(txr.serialize());
+            db.record_tx(&StoredTx {
+                txid_hex: txr_txid.clone(),
+                mode: format!("{}/txr", mode.name()),
+                raw_hex: txr_hex.clone(),
+                created_at,
+                confirmations: 0,
+                block_height: None,
+            })
             .map_err(|e| ApiError::internal(&e.to_string()))?;
-        let carrier_start = funded.base.vout.len() + 1; // after base outs + OP_RETURN
-        let outpoints: Vec<([u8; 32], u32)> = (0..actual_parts)
-            .map(|k| (txc_serial, (carrier_start + k) as u32))
-            .collect();
-        let dest_spk = match funded.change_spk.clone() {
-            Some(s) => s,
-            None => {
-                Wallet::address_at(&session.seed, state.network, 0)
-                    .map_err(|e| ApiError::internal(&e.to_string()))?
-                    .script_pubkey
-            }
-        };
-        // Measure with fee 0, then rebuild with the enforced per-KB fee.
-        let probe = crate::transaction::reveal::build_reveal_tx(
-            algo,
-            &outpoints,
-            &key.pk,
-            &pq_sig,
-            dest_spk.clone(),
-            carrier_each,
-            0,
-        )
-        .map_err(|e| ApiError::bad_request(&e.to_string()))?;
-        txr_fee = required_tx_r_fee(probe.serialized_len(), cfg.wallet.tx_r_per_kb_koinu);
-        check_tx_r_fee(
-            txr_fee,
-            probe.serialized_len(),
-            cfg.wallet.tx_r_per_kb_koinu,
-        )
-        .map_err(|e| ApiError::bad_request(&e.to_string()))?;
-        let txr = crate::transaction::reveal::build_reveal_tx(
-            algo,
-            &outpoints,
-            &key.pk,
-            &pq_sig,
-            dest_spk,
-            carrier_each,
-            txr_fee,
-        )
-        .map_err(|e| ApiError::bad_request(&e.to_string()))?;
-        let txr_txid = txr.txid_hex();
-        let txr_hex = hex::encode(txr.serialize());
-        db.record_tx(&StoredTx {
-            txid_hex: txr_txid.clone(),
-            mode: format!("{}/txr", mode.name()),
-            raw_hex: txr_hex.clone(),
-            created_at,
-            confirmations: 0,
-            block_height: None,
-        })
+            txr_json = serde_json::json!({
+                "txr_hex": txr_hex,
+                "txr_txid": txr_txid,
+                "fee_koinu": prepared.txr_fee_koinu,
+                "size_bytes": txr.serialized_len(),
+            });
+            (Some(txr_txid), Some(txr_hex))
+        }
+        None => (None, None),
+    };
+    let pair_state = if mode.wants_reveal() {
+        PqState::ReadyToBroadcast
+    } else {
+        PqState::CommitmentOnly
+    };
+    let opreturn = commitment::build_opreturn(algo, &prepared.commitment)
         .map_err(|e| ApiError::internal(&e.to_string()))?;
-        txr_json =
-            serde_json::json!({"txr_hex": txr_hex, "txr_txid": txr_txid, "fee_koinu": txr_fee});
-    }
+    db.save_pair(&PqPair {
+        txc_txid: txc_txid.clone(),
+        mode: mode.name().to_string(),
+        algorithm: algo.name().to_string(),
+        state: pair_state.name().to_string(),
+        txc_hex: txc_hex.clone(),
+        txr_txid: txr_txid_opt,
+        txr_hex: txr_hex_opt,
+        base_hex: Some(hex::encode(funded.base.serialize())),
+        sighash_hex: Some(hex::encode(prepared.sighash)),
+        pk_hex: Some(hex::encode(&key.pk)),
+        sig_hex: Some(hex::encode(&prepared.pq_sig)),
+        commitment_hex: Some(hex::encode(prepared.commitment)),
+        input0_spk_hex: Some(hex::encode(&input_spks[0])),
+        carrier_vouts_json: serde_json::to_string(&prepared.carrier_vouts)
+            .unwrap_or_else(|_| "[]".to_string()),
+        carrier_each_koinu: if actual_parts == 0 { 0 } else { carrier_each },
+        txc_fee_koinu: funded.fee_koinu,
+        txr_fee_koinu: prepared.txr_fee_koinu,
+        txc_confirmations: 0,
+        txr_confirmations: 0,
+        txc_height: None,
+        txr_height: None,
+        broadcast_attempts: 0,
+        last_error: None,
+        created_at,
+        updated_at: created_at,
+    })
+    .map_err(|e| ApiError::internal(&e.to_string()))?;
 
     for u in &funded.selection.inputs {
         let _ = db.delete_utxo(&u.txid_hex(), u.vout);
     }
+    let total_fee = funded.fee_koinu.saturating_add(prepared.txr_fee_koinu);
     Ok(api_json(
         StatusCode::CREATED,
         &serde_json::json!({
             "mode": mode.name(),
             "algorithm": algo.name(),
+            "pair_state": pair_state.name(),
             "txc_hex": txc_hex,
             "txc_txid": txc_txid,
-            "commitment_hex": hex::encode(commit),
+            "txc_size_bytes": txc.serialized_len(),
+            "commitment_hex": hex::encode(prepared.commitment),
             "opreturn_hex": hex::encode(opreturn),
+            "sighash_hex": hex::encode(prepared.sighash),
             "pk_len": key.pk.len(),
-            "sig_len": pq_sig.len(),
+            "sig_len": prepared.pq_sig.len(),
             "pq_fingerprint": key.fingerprint,
             "parts": actual_parts,
             "selection": selection_json(&funded.selection),
             "fee_koinu": funded.fee_koinu,
             "carrier_each_koinu": if actual_parts == 0 { 0 } else { carrier_each },
             "reveal": txr_json,
-            "txr_fee_koinu": txr_fee,
-            "broadcast": {"done": false, "hint": "NOT broadcast. POST /api/send/broadcast {txid, confirm:true} to broadcast each tx."},
+            "txr_fee_koinu": prepared.txr_fee_koinu,
+            "total_fee_koinu": total_fee,
+            "broadcast": {"done": false, "hint": "NOT broadcast. POST /api/send/broadcast-pair {txc_txid, confirm:true} to broadcast TX_C then TX_R in sequence after review."},
             "honesty": HONESTY,
         }),
     ))
@@ -1120,12 +1143,39 @@ pub async fn send_broadcast(
             let _ = db.set_confirmations(txid, 0, None);
         }
     }
+    // Pair warning: a lone TX_C broadcast leaves the reveal leg pending —
+    // say so explicitly instead of reporting bare success.
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(txid) = req.txid.as_deref() {
+        if let Ok(db) = open_db(&state) {
+            if let Ok(Some(pair)) = db.get_pair(txid) {
+                if pair.txr_txid.is_some()
+                    && !matches!(
+                        PqState::parse(&pair.state),
+                        Some(
+                            PqState::RevealBroadcast
+                                | PqState::RevealInMempool
+                                | PqState::RevealConfirmed
+                                | PqState::PqVerified
+                        )
+                    )
+                {
+                    warnings.push(format!(
+                        "This TX_C belongs to pair {} whose TX_R ({}) was NOT broadcast by this call; use POST /api/send/broadcast-pair or /api/pq/retry to complete the reveal.",
+                        pair.txc_txid,
+                        pair.txr_txid.as_deref().unwrap_or("?")
+                    ));
+                }
+            }
+        }
+    }
     Ok(api_json(
         StatusCode::OK,
         &serde_json::json!({
             "txid": out.0,
             "backend": backend,
             "note": out.1,
+            "warnings": warnings,
         }),
     ))
 }
@@ -1215,6 +1265,1283 @@ fn broadcast_via(
         )),
         other => Err(ApiError::bad_request(&format!("unknown backend '{other}'"))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// PQ pairs: sequenced broadcast, adoption, monitoring (blocking inner fns are
+// `pub` so integration tests drive the SAME code the endpoints call)
+// ---------------------------------------------------------------------------
+
+fn explorer_tx_url(cfg: &crate::config::Config, txid: &str) -> String {
+    let base = cfg
+        .blockchain
+        .dogechain_url
+        .clone()
+        .unwrap_or_else(|| dogechain::DOGECHAIN_BASE.to_string());
+    format!("{}/tx/{txid}", base.trim_end_matches('/'))
+}
+
+fn status_name(s: &TxStatus) -> &'static str {
+    match s {
+        TxStatus::Unseen => "unseen",
+        TxStatus::Mempool => "mempool",
+        TxStatus::Mined { .. } => "mined",
+    }
+}
+
+fn confirmations_for(status: &TxStatus, tip: Option<u32>) -> (u32, Option<u32>) {
+    match (status, tip) {
+        (TxStatus::Mined { block_height }, Some(tip)) => (
+            tip.saturating_sub(*block_height).saturating_add(1).max(1),
+            Some(*block_height),
+        ),
+        (TxStatus::Mined { block_height }, None) => (1, Some(*block_height)),
+        _ => (0, None),
+    }
+}
+
+/// Boxed [`ChainProvider`] for backends with a trait implementation.
+fn chain_provider_boxed(
+    cfg: &crate::config::Config,
+    network: crate::config::Network,
+    policy: &BroadcastPolicy,
+) -> Result<Box<dyn ChainProvider>, ApiError> {
+    match cfg.blockchain.backend.as_str() {
+        "mock" => Ok(Box::new(
+            MockProvider::new(network, 0).with_policy(policy.clone()),
+        )),
+        "electrum" => {
+            let url = cfg.blockchain.electrum_url.clone().ok_or_else(|| {
+                ApiError::bad_request("electrum backend needs electrum_url in settings")
+            })?;
+            Ok(Box::new(
+                ElectrumProvider::new(network, &url)
+                    .map_err(|e| ApiError::bad_request(&e.to_string()))?
+                    .with_policy(policy.clone()),
+            ))
+        }
+        _ => Err(ApiError::bad_request(
+            "backend has no ChainProvider implementation",
+        )),
+    }
+}
+
+/// Broadcast one leg with classification + bounded backoff.
+fn broadcast_leg(
+    provider: &dyn ChainProvider,
+    raw_hex: &str,
+    expected_txid: &str,
+) -> Result<BroadcastReceipt, crate::blockchain::ChainError> {
+    broadcast_with_retry(
+        || provider.broadcast(raw_hex, BroadcastConfirm::confirmed()),
+        expected_txid,
+        &RetryPolicy::default_policy(),
+    )
+}
+
+/// POST /api/send/broadcast-pair {txc_txid, confirm:true}: broadcast TX_C,
+/// require acceptance (or already-known), then broadcast TX_R. Both legs use
+/// bounded retries; TX_R is NEVER silently skipped for reveal pairs.
+/// `skip_known` (retry path) leaves already-visible legs untouched.
+pub async fn send_broadcast_pair(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<BroadcastPairReq>,
+) -> Result<Response, ApiError> {
+    Authed::require(&state, &headers)?;
+    if req.confirm != Some(true) {
+        return Err(ApiError::bad_request(
+            "broadcast needs explicit {confirm:true}",
+        ));
+    }
+    let cfg = state.config();
+    let network = state.network;
+    let db_path = state.db_path.clone();
+    let txc_txid = req.txc_txid.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        broadcast_pair_inner(&db_path, &cfg, network, &txc_txid, false)
+    })
+    .await
+    .map_err(|e| ApiError::internal(&format!("broadcast-pair task: {e}")))??;
+    Ok(api_json(StatusCode::OK, &out))
+}
+
+#[derive(Deserialize)]
+pub struct BroadcastPairReq {
+    pub txc_txid: String,
+    pub confirm: Option<bool>,
+}
+
+/// Shared pair-broadcast engine (blocking). See [`send_broadcast_pair`].
+/// `injected` overrides the constructed provider for `mock`/`electrum`
+/// backends (stateful test doubles); production passes `None`.
+pub fn broadcast_pair_inner(
+    db_path: &str,
+    cfg: &crate::config::Config,
+    network: crate::config::Network,
+    txc_txid: &str,
+    skip_known: bool,
+) -> Result<serde_json::Value, ApiError> {
+    broadcast_pair_inner_with(None, db_path, cfg, network, txc_txid, skip_known)
+}
+
+pub fn broadcast_pair_inner_with(
+    injected: Option<&dyn ChainProvider>,
+    db_path: &str,
+    cfg: &crate::config::Config,
+    network: crate::config::Network,
+    txc_txid: &str,
+    skip_known: bool,
+) -> Result<serde_json::Value, ApiError> {
+    let db = Storage::open(db_path).map_err(|e| ApiError::internal(&e.to_string()))?;
+    let pair = db
+        .get_pair(txc_txid)
+        .map_err(|e| ApiError::internal(&e.to_string()))?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "no tracked pair with that TX_C (POST /api/pq/adopt first for pairs built before pair tracking)",
+            )
+        })?;
+    let policy = BroadcastPolicy::from_config(network, &cfg.security);
+    policy.check(BroadcastConfirm::confirmed()).map_err(|e| {
+        if matches!(e, crate::blockchain::ChainError::Refused(_)) {
+            ApiError::forbidden(&e.to_string())
+        } else {
+            ApiError::internal(&e.to_string())
+        }
+    })?;
+    let now = crate::storage::now_unix();
+    let attempts = pair.broadcast_attempts.saturating_add(1);
+
+    let txr_expected = pair.txr_txid.clone();
+    let txr_hex = pair.txr_hex.clone();
+    let txc_hex = pair.txc_hex.clone();
+    let backend = cfg.blockchain.backend.clone();
+
+    let run = |provider: &dyn ChainProvider| -> Result<(LegOutcome, Option<LegOutcome>), ApiError> {
+        let visible = |txid: &str| -> bool {
+            skip_known && !matches!(provider.tx_status(txid), Ok(TxStatus::Unseen) | Err(_))
+        };
+        let txc_out = if visible(&pair.txc_txid) {
+            LegOutcome::SkippedVisible
+        } else {
+            LegOutcome::Broadcast(
+                broadcast_leg(provider, &txc_hex, &pair.txc_txid)
+                    .map_err(|e| ApiError::bad_request(&format!("TX_C leg: {e}")))?,
+            )
+        };
+        let txr_out = match (&txr_hex, &txr_expected) {
+            (Some(hex), Some(txid)) => Some(if visible(txid) {
+                LegOutcome::SkippedVisible
+            } else {
+                // Parent-availability gate: refuse to spin on TX_R while the
+                // backend cannot see TX_C at all (its error would be noise).
+                if matches!(provider.tx_status(&pair.txc_txid), Ok(TxStatus::Unseen)) {
+                    return Err(ApiError::bad_request(
+                        "TX_R leg deferred: TX_C is not visible to the backend yet (retry shortly)",
+                    ));
+                }
+                LegOutcome::Broadcast(
+                    broadcast_leg(provider, hex, txid)
+                        .map_err(|e| ApiError::bad_request(&format!("TX_R leg: {e}")))?,
+                )
+            }),
+            _ => None,
+        };
+        Ok((txc_out, txr_out))
+    };
+
+    let outcome: Result<(LegOutcome, Option<LegOutcome>), ApiError> = match backend.as_str() {
+        "mock" | "electrum" => {
+            let mut owned: Option<Box<dyn ChainProvider>> = None;
+            if injected.is_none() {
+                owned = Some(chain_provider_boxed(cfg, network, &policy)?);
+            }
+            let provider: &dyn ChainProvider = match injected {
+                Some(p) => p,
+                None => owned.as_ref().map(|b| b.as_ref()).expect("constructed"),
+            };
+            run(provider)
+        }
+        "core-rpc" => {
+            let provider = CoreRpcProvider::new(
+                network,
+                &cfg.blockchain.core_rpc_url,
+                &cfg.blockchain.core_rpc_user,
+            )
+            .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+            let password = rpc_password()
+                .ok_or_else(|| ApiError::bad_request("core-rpc needs env DOGECOIN_RPC_PASSWORD"))?;
+            let visible = |txid: &str| -> bool {
+                skip_known
+                    && !matches!(
+                        provider.live_tx_status(&password, txid),
+                        Ok(TxStatus::Unseen) | Err(_)
+                    )
+            };
+            let policy_c = policy.clone();
+            let txc_out = if visible(&pair.txc_txid) {
+                LegOutcome::SkippedVisible
+            } else {
+                LegOutcome::Broadcast(
+                    broadcast_with_retry(
+                        || {
+                            provider.live_broadcast(
+                                &password,
+                                &policy_c,
+                                &txc_hex,
+                                BroadcastConfirm::confirmed(),
+                            )
+                        },
+                        &pair.txc_txid,
+                        &RetryPolicy::default_policy(),
+                    )
+                    .map_err(|e| ApiError::bad_request(&format!("TX_C leg: {e}")))?,
+                )
+            };
+            let txr_out = match (&txr_hex, &txr_expected) {
+                (Some(hex), Some(txid)) => Some(if visible(txid) {
+                    LegOutcome::SkippedVisible
+                } else {
+                    if matches!(
+                        provider.live_tx_status(&password, &pair.txc_txid),
+                        Ok(TxStatus::Unseen)
+                    ) {
+                        return Err(ApiError::bad_request(
+                            "TX_R leg deferred: TX_C is not visible to the backend yet (retry shortly)",
+                        ));
+                    }
+                    LegOutcome::Broadcast(
+                        broadcast_with_retry(
+                            || {
+                                provider.live_broadcast(
+                                    &password,
+                                    &policy_c,
+                                    hex,
+                                    BroadcastConfirm::confirmed(),
+                                )
+                            },
+                            txid,
+                            &RetryPolicy::default_policy(),
+                        )
+                        .map_err(|e| ApiError::bad_request(&format!("TX_R leg: {e}")))?,
+                    )
+                }),
+                _ => None,
+            };
+            Ok((txc_out, txr_out))
+        }
+        "third-party" => {
+            // Single attempt per leg (the third-party error taxonomy is
+            // unknown, so blind retries could double-spend fees elsewhere).
+            let base = cfg.blockchain.third_party_url.clone().ok_or_else(|| {
+                ApiError::bad_request("third-party backend needs third_party_url in settings")
+            })?;
+            let provider = ThirdPartyProvider::new(network, &base)
+                .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+            let post_leg = |hex: &str, expected: &str| -> Result<BroadcastReceipt, ApiError> {
+                let body = serde_json::json!({"raw_hex": hex}).to_string();
+                let (code, resp) = crate::blockchain::http::post_json(
+                    &provider.broadcast_url(),
+                    None,
+                    &body,
+                    Duration::from_secs(15),
+                )
+                .map_err(|e| ApiError::bad_request(&format!("third-party: {e}")))?;
+                if code != 200 {
+                    return Err(ApiError::bad_request(&format!("third-party http {code}")));
+                }
+                let v: serde_json::Value = serde_json::from_slice(&resp)
+                    .map_err(|e| ApiError::bad_request(&format!("third-party json: {e}")))?;
+                let txid = v
+                    .get("txid")
+                    .and_then(|t| t.as_str())
+                    .ok_or_else(|| ApiError::bad_request("third-party response has no txid"))?;
+                if !txid.eq_ignore_ascii_case(expected) {
+                    return Err(ApiError::bad_request(
+                        "third-party accepted a different txid than the local one",
+                    ));
+                }
+                Ok(BroadcastReceipt {
+                    txid: txid.to_string(),
+                    already_known: false,
+                    attempts: 1,
+                })
+            };
+            let txc_out = LegOutcome::Broadcast(
+                post_leg(&txc_hex, &pair.txc_txid)
+                    .map_err(|e| ApiError::bad_request(&format!("TX_C leg: {}", e.message())))?,
+            );
+            let txr_out = match (&txr_hex, &txr_expected) {
+                (Some(hex), Some(txid)) => {
+                    Some(LegOutcome::Broadcast(post_leg(hex, txid).map_err(|e| {
+                        ApiError::bad_request(&format!("TX_R leg: {}", e.message()))
+                    })?))
+                }
+                _ => None,
+            };
+            Ok((txc_out, txr_out))
+        }
+        "p2p" => {
+            return Err(ApiError::unavailable(
+                "p2p broadcast needs a native libdogecoin build (run ./install.sh, then rebuild)",
+            ))
+        }
+        other => return Err(ApiError::bad_request(&format!("unknown backend '{other}'"))),
+    };
+
+    // Persist results. TX_R failure after TX_C success is PARTIAL, never
+    // silent: the payment may already be confirmed while the PQ proof is
+    // still missing.
+    let mut warnings = vec![
+        "Carrier outputs are publicly spendable (anyone-can-spend P2SH) until TX_R confirms; do not delay the reveal leg.".to_string(),
+    ];
+    let (txc_json, txr_json, new_state, err_note) = match outcome {
+        Ok((txc_out, txr_out)) => {
+            let txc_json = leg_json(&pair.txc_txid, &txc_out);
+            let (txr_json, state) = match (&txr_out, &txr_expected) {
+                (Some(o), Some(txid)) => (
+                    serde_json::json!({"txid": txid, "leg": leg_json(txid, o)}),
+                    PqState::RevealBroadcast.name(),
+                ),
+                _ => {
+                    if pair.txr_txid.is_some() {
+                        warnings.push(
+                            "TX_R was expected but no reveal leg ran; pair left for retry"
+                                .to_string(),
+                        );
+                    }
+                    (serde_json::json!(null), PqState::CommitmentBroadcast.name())
+                }
+            };
+            // Mirror into the legacy txs rows (best effort).
+            let _ = db.set_confirmations(&pair.txc_txid, 0, None);
+            if let Some(txid) = txr_expected.as_deref() {
+                if txr_out.is_some() {
+                    let _ = db.set_confirmations(txid, 0, None);
+                }
+            }
+            (txc_json, txr_json, state, None)
+        }
+        Err(e) => {
+            // TX_C errors abort before any TX_R attempt (state unchanged);
+            // TX_R errors after TX_C acceptance are PARTIAL (reveal_failed).
+            let msg = e.message().to_string();
+            let txr_failed = msg.starts_with("TX_R");
+            let state = if txr_failed {
+                PqState::RevealFailed.name().to_string()
+            } else {
+                pair.state.clone()
+            };
+            if txr_failed {
+                warnings.push(
+                    "TX_C may already be confirmed on-chain while its supplementary PQ proof is incomplete; inspect TX_C, then retry the reveal leg only.".to_string(),
+                );
+            }
+            let _ = db.record_pair_attempt(&pair.txc_txid, attempts, now, Some(&msg));
+            let _ = db.set_pair_state(&pair.txc_txid, &state, now, Some(&msg));
+            return Ok(serde_json::json!({
+                "ok": false,
+                "txc_txid": pair.txc_txid,
+                "txr_txid": pair.txr_txid,
+                "error": msg,
+                "state": state,
+                "broadcast_attempts": attempts,
+                "warnings": warnings,
+            }));
+        }
+    };
+    let _ = db.record_pair_attempt(&pair.txc_txid, attempts, now, err_note);
+    let _ = db.set_pair_state(&pair.txc_txid, new_state, now, None);
+    Ok(serde_json::json!({
+        "ok": true,
+        "txc": txc_json,
+        "txr": txr_json,
+        "state": new_state,
+        "backend": backend,
+        "total_fee_koinu": pair.txc_fee_koinu.saturating_add(pair.txr_fee_koinu),
+        "txc_explorer": explorer_tx_url(cfg, &pair.txc_txid),
+        "txr_explorer": txr_expected.as_deref().map(|t| explorer_tx_url(cfg, t)),
+        "broadcast_attempts": attempts,
+        "warnings": warnings,
+        "honesty": HONESTY,
+    }))
+}
+
+/// Outcome of one broadcast leg.
+enum LegOutcome {
+    Broadcast(BroadcastReceipt),
+    SkippedVisible,
+}
+
+fn leg_json(txid: &str, outcome: &LegOutcome) -> serde_json::Value {
+    match outcome {
+        LegOutcome::Broadcast(r) => serde_json::json!({
+            "txid": txid,
+            "accepted": true,
+            "already_known": r.already_known,
+            "attempts": r.attempts,
+        }),
+        LegOutcome::SkippedVisible => serde_json::json!({
+            "txid": txid,
+            "accepted": true,
+            "already_known": true,
+            "skipped": true,
+            "note": "leg already visible on the backend; not re-sent",
+        }),
+    }
+}
+
+/// Offline local verdict for a pair (re-parses stored bytes; no network).
+/// Never claims on-chain truth — confirmation comes from [`refresh_pair_inner`].
+fn local_pair_verdict(pair: &PqPair) -> serde_json::Value {
+    let algo = crate::crypto::Algorithm::parse(&pair.algorithm).unwrap_or(Algorithm::Falcon512);
+    let txc_raw = hex::decode(&pair.txc_hex).unwrap_or_default();
+    let txc = parse_legacy(&txc_raw);
+    let txr = pair
+        .txr_hex
+        .as_deref()
+        .map(|h| hex::decode(h).unwrap_or_default())
+        .map(|raw| parse_legacy(&raw));
+    let (txc, txr) = match (txc, txr) {
+        (Ok(txc), None) => (txc, None),
+        (Ok(txc), Some(Ok(txr))) => (txc, Some(txr)),
+        _ => {
+            return serde_json::json!({
+                "local_status": "failed",
+                "detail": "stored pair bytes do not parse",
+            })
+        }
+    };
+    let spk = pair
+        .input0_spk_hex
+        .as_deref()
+        .map(|h| hex::decode(h).unwrap_or_default())
+        .unwrap_or_default();
+    let carrier_total = crate::transaction::pair::carrier_total_of(&txc);
+    match txr {
+        Some(txr) => {
+            let report = verify_full_reveal(&txc, &txr, algo, &spk, carrier_total);
+            serde_json::json!({
+                "local_status": report.status.name(),
+                "success": report.status.is_success(),
+                "detail": report.detail,
+                "pk_len": report.pk_len,
+                "sig_len": report.sig_len,
+                "sighash_hex": report.sighash_hex,
+                "commitment_hex": pair.commitment_hex,
+                "txc_size_bytes": txc.serialized_len(),
+                "txr_size_bytes": txr.serialized_len(),
+            })
+        }
+        None => serde_json::json!({
+            "local_status": "commitment_only",
+            "success": false,
+            "detail": "no TX_R stored for this pair (commitment-only shape or unrecovered reveal)",
+            "commitment_hex": pair.commitment_hex,
+            "txc_size_bytes": txc.serialized_len(),
+        }),
+    }
+}
+
+/// Carrier funding state per backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CarrierState {
+    Unspent,
+    /// Spent by our own TX_R (expected once revealed).
+    SpentByOwnReveal,
+    /// Gone while our TX_R is still unseen (anyone-can-spend risk realized).
+    SpentUnexpectedly,
+    /// Backend cannot answer (mock/third-party/p2p) or TX_C unknown.
+    Unknown,
+}
+
+fn carrier_state_name(s: &CarrierState) -> &'static str {
+    match s {
+        CarrierState::Unspent => "unspent",
+        CarrierState::SpentByOwnReveal => "spent_by_own_reveal",
+        CarrierState::SpentUnexpectedly => "spent_unexpectedly",
+        CarrierState::Unknown => "unknown",
+    }
+}
+
+/// Refresh one pair against the backend (blocking): per-leg statuses,
+/// confirmation math from the tip, carrier funding check, forward state
+/// transitions (plus reorg demotion), and local re-verification once both
+/// legs are mined. A pair is NEVER marked `pq_verified` from TX_C alone.
+pub fn refresh_pair_inner(
+    db_path: &str,
+    cfg: &crate::config::Config,
+    network: crate::config::Network,
+    txc_txid: &str,
+) -> Result<serde_json::Value, ApiError> {
+    refresh_pair_inner_with(None, db_path, cfg, network, txc_txid)
+}
+
+/// Refresh engine with injectable provider (see [`broadcast_pair_inner_with`]).
+pub fn refresh_pair_inner_with(
+    injected: Option<&dyn ChainProvider>,
+    db_path: &str,
+    cfg: &crate::config::Config,
+    network: crate::config::Network,
+    txc_txid: &str,
+) -> Result<serde_json::Value, ApiError> {
+    let db = Storage::open(db_path).map_err(|e| ApiError::internal(&e.to_string()))?;
+    let pair = db
+        .get_pair(txc_txid)
+        .map_err(|e| ApiError::internal(&e.to_string()))?
+        .ok_or_else(|| ApiError::not_found("no tracked pair with that TX_C"))?;
+    let backend = cfg.blockchain.backend.clone();
+
+    // Query per-leg statuses + tip height.
+    let (txc_status, txr_status, tip): (TxStatus, Option<TxStatus>, Option<u32>) = match backend
+        .as_str()
+    {
+        "mock" | "electrum" => {
+            let mut owned: Option<Box<dyn ChainProvider>> = None;
+            if injected.is_none() {
+                owned = Some(chain_provider_boxed(
+                    cfg,
+                    network,
+                    &BroadcastPolicy::from_config(network, &cfg.security),
+                )?);
+            }
+            let provider: &dyn ChainProvider = match injected {
+                Some(p) => p,
+                None => owned.as_ref().map(|b| b.as_ref()).expect("constructed"),
+            };
+            let tip = provider.chain_height().ok();
+            // Electrum heights resolve through the pair's own scripts
+            // (the shared carrier history is server-refused as too
+            // large); every other provider uses generic statuses.
+            if backend == "electrum" && injected.is_none() {
+                let url = cfg.blockchain.electrum_url.clone().ok_or_else(|| {
+                    ApiError::bad_request("electrum backend needs electrum_url in settings")
+                })?;
+                let client = crate::blockchain::electrum::ElectrumClient::new(network, &url)
+                    .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+                let input0 = pair
+                    .input0_spk_hex
+                    .as_deref()
+                    .map(hex::decode)
+                    .transpose()
+                    .map_err(|_| ApiError::bad_request("stored input-0 script is not hex"))?
+                    .unwrap_or_default();
+                let (txc, txr) = client
+                    .live_pair_statuses(&pair.txc_hex, pair.txr_hex.as_deref(), &input0)
+                    .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+                (txc, txr, tip)
+            } else {
+                let txc = provider
+                    .tx_status(&pair.txc_txid)
+                    .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+                let txr = match pair.txr_txid.as_deref() {
+                    Some(t) => Some(
+                        provider
+                            .tx_status(t)
+                            .map_err(|e| ApiError::bad_request(&e.to_string()))?,
+                    ),
+                    None => None,
+                };
+                (txc, txr, tip)
+            }
+        }
+        "core-rpc" => {
+            let provider = CoreRpcProvider::new(
+                network,
+                &cfg.blockchain.core_rpc_url,
+                &cfg.blockchain.core_rpc_user,
+            )
+            .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+            let password = rpc_password()
+                .ok_or_else(|| ApiError::bad_request("core-rpc needs env DOGECOIN_RPC_PASSWORD"))?;
+            let tip = provider.live_height(&password).ok();
+            let txc = provider
+                .live_tx_status(&password, &pair.txc_txid)
+                .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+            let txr = match pair.txr_txid.as_deref() {
+                Some(t) => Some(
+                    provider
+                        .live_tx_status(&password, t)
+                        .map_err(|e| ApiError::bad_request(&e.to_string()))?,
+                ),
+                None => None,
+            };
+            (txc, txr, tip)
+        }
+        "third-party" => {
+            let base = cfg.blockchain.third_party_url.clone().ok_or_else(|| {
+                ApiError::bad_request("third-party backend needs third_party_url in settings")
+            })?;
+            let provider = ThirdPartyProvider::new(network, &base)
+                .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+            let tip = crate::blockchain::http::get(&provider.height_url(), Duration::from_secs(10))
+                .ok()
+                .and_then(|(code, body)| {
+                    (code == 200)
+                        .then(|| serde_json::from_slice::<serde_json::Value>(&body).ok())
+                        .flatten()
+                })
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.get("height").and_then(|x| x.as_u64()))
+                })
+                .and_then(|h| u32::try_from(h).ok());
+            let seen = |txid: &str| -> TxStatus {
+                match crate::blockchain::http::get(&provider.tx_url(txid), Duration::from_secs(10))
+                {
+                    Ok((200, _)) => TxStatus::Mempool,
+                    _ => TxStatus::Unseen,
+                }
+            };
+            let txr = pair.txr_txid.as_deref().map(seen);
+            (seen(&pair.txc_txid), txr, tip)
+        }
+        "p2p" => {
+            return Err(ApiError::unavailable(
+                "p2p status refresh needs a native libdogecoin build",
+            ))
+        }
+        other => return Err(ApiError::bad_request(&format!("unknown backend '{other}'"))),
+    };
+
+    // Carrier funding check (only meaningful once TX_C is known).
+    let mut carrier = CarrierState::Unknown;
+    if !matches!(txc_status, TxStatus::Unseen) && !pair.carrier_vouts().is_empty() {
+        let txr_seen = !matches!(txr_status, None | Some(TxStatus::Unseen));
+        carrier = match backend.as_str() {
+            "electrum" => {
+                let url = cfg.blockchain.electrum_url.clone().unwrap_or_default();
+                match ElectrumProvider::new(network, &url) {
+                    Ok(p) => {
+                        let sh = crate::blockchain::electrum::scripthash_hex(
+                            &crate::carrier::CARRIER_SPK,
+                        );
+                        match p.client().live_unspent_for_scripthash(&sh) {
+                            Ok(entries) => {
+                                let all_unspent = pair.carrier_vouts().iter().all(|v| {
+                                    entries.iter().any(|e| {
+                                        e.tx_hash.eq_ignore_ascii_case(&pair.txc_txid)
+                                            && e.tx_pos == *v
+                                    })
+                                });
+                                if all_unspent {
+                                    CarrierState::Unspent
+                                } else if txr_seen {
+                                    CarrierState::SpentByOwnReveal
+                                } else {
+                                    CarrierState::SpentUnexpectedly
+                                }
+                            }
+                            Err(_) => CarrierState::Unknown,
+                        }
+                    }
+                    Err(_) => CarrierState::Unknown,
+                }
+            }
+            "core-rpc" => match rpc_password() {
+                Some(password) => {
+                    match CoreRpcProvider::new(
+                        network,
+                        &cfg.blockchain.core_rpc_url,
+                        &cfg.blockchain.core_rpc_user,
+                    ) {
+                        Ok(p) => {
+                            let mut any_gone = false;
+                            for v in pair.carrier_vouts() {
+                                match p.live_gettxout(&password, &pair.txc_txid, v) {
+                                    Ok(Some(_)) => {}
+                                    Ok(None) => {
+                                        any_gone = true;
+                                        break;
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            if !any_gone {
+                                CarrierState::Unspent
+                            } else if txr_seen {
+                                CarrierState::SpentByOwnReveal
+                            } else {
+                                CarrierState::SpentUnexpectedly
+                            }
+                        }
+                        Err(_) => CarrierState::Unknown,
+                    }
+                }
+                None => CarrierState::Unknown,
+            },
+            _ => {
+                if txr_seen {
+                    CarrierState::SpentByOwnReveal
+                } else {
+                    CarrierState::Unknown
+                }
+            }
+        };
+    }
+
+    // Confirmation math + persistence.
+    let (txc_confs, txc_height) = confirmations_for(&txc_status, tip);
+    let (txr_confs, txr_height) = match &txr_status {
+        Some(s) => confirmations_for(s, tip),
+        None => (0, None),
+    };
+    let now = crate::storage::now_unix();
+    let _ = db.set_pair_confirmations(
+        &pair.txc_txid,
+        txc_confs,
+        txc_height,
+        txr_confs,
+        txr_height,
+        now,
+    );
+    let _ = db.set_confirmations(&pair.txc_txid, txc_confs, txc_height);
+    if let Some(t) = pair.txr_txid.as_deref() {
+        let _ = db.set_confirmations(t, txr_confs, txr_height);
+    }
+
+    // State machine: forward on new sightings, demote on reorg disappearance.
+    let current = PqState::parse(&pair.state).unwrap_or(PqState::Draft);
+    let mut next = current;
+    let txc_mined = matches!(txc_status, TxStatus::Mined { .. });
+    let txc_seen = !matches!(txc_status, TxStatus::Unseen);
+    let txr_mined = matches!(txr_status, Some(TxStatus::Mined { .. }));
+    let txr_seen = !matches!(txr_status, None | Some(TxStatus::Unseen));
+    if !current.is_terminal() {
+        // Reorg demotion: a previously mined leg that vanishes returns to
+        // its mempool/broadcast state (never backwards past broadcast).
+        let was_txc_mined = pair.txc_height.is_some();
+        let was_txr_mined = pair.txr_height.is_some();
+        if was_txc_mined && !txc_mined {
+            next = PqState::CommitmentInMempool;
+        }
+        if was_txr_mined && !txr_mined {
+            next = PqState::RevealInMempool;
+        }
+        // Forward transitions.
+        if txc_mined && !txr_mined {
+            next = PqState::CommitmentConfirmed;
+        } else if txc_seen
+            && matches!(
+                next,
+                PqState::Draft
+                    | PqState::ReadyToBroadcast
+                    | PqState::CommitmentBroadcast
+                    | PqState::RecoveryRequired
+            )
+        {
+            next = PqState::CommitmentInMempool;
+        }
+        if txr_mined {
+            next = PqState::RevealConfirmed;
+        } else if txr_seen
+            && matches!(
+                next,
+                PqState::CommitmentConfirmed
+                    | PqState::CommitmentInMempool
+                    | PqState::CommitmentBroadcast
+                    | PqState::RevealBroadcast
+                    | PqState::RecoveryRequired
+            )
+        {
+            next = PqState::RevealInMempool;
+        }
+        if carrier == CarrierState::SpentUnexpectedly {
+            next = PqState::CarrierSpentUnexpectedly;
+        }
+        // Both legs mined: re-verify locally, then mark verified (or failed).
+        if txc_mined && txr_mined && pair.txr_hex.is_some() {
+            let verdict = local_pair_verdict(&pair);
+            let local = verdict["local_status"].as_str().unwrap_or("");
+            next = match local {
+                "fully-verified" => PqState::PqVerified,
+                "commitment-mismatch" => PqState::CommitmentMismatch,
+                "failed" => PqState::PqSignatureInvalid,
+                _ => PqState::PqVerificationPending,
+            };
+        }
+    }
+    if next != current {
+        let _ = db.set_pair_state(&pair.txc_txid, next.name(), now, None);
+    }
+
+    let mut warnings = Vec::new();
+    if txc_mined && !txr_seen && pair.txr_hex.is_some() {
+        warnings.push(
+            "Payment (TX_C) is confirmed but its supplementary PQ proof (TX_R) is still missing; broadcast the reveal leg.".to_string(),
+        );
+    }
+    if carrier == CarrierState::SpentUnexpectedly {
+        warnings.push(
+            "Carrier outputs were spent by a transaction other than this pair's TX_R; the original reveal can no longer confirm (carriers are anyone-can-spend).".to_string(),
+        );
+    }
+    Ok(serde_json::json!({
+        "txc_txid": pair.txc_txid,
+        "txr_txid": pair.txr_txid,
+        "state": next.name(),
+        "previous_state": current.name(),
+        "backend": backend,
+        "tip_height": tip,
+        "txc": {"status": status_name(&txc_status), "confirmations": txc_confs, "height": txc_height,
+                "explorer": explorer_tx_url(cfg, &pair.txc_txid)},
+        "txr": match (&txr_status, pair.txr_txid.as_deref()) {
+            (Some(s), Some(t)) => {
+                let (c, h) = confirmations_for(s, tip);
+                serde_json::json!({"status": status_name(s), "confirmations": c, "height": h,
+                                   "explorer": explorer_tx_url(cfg, t)})
+            }
+            _ => serde_json::json!({"status": "missing", "note": "no TX_R stored for this pair"}),
+        },
+        "carriers": {"state": carrier_state_name(&carrier), "vouts": pair.carrier_vouts()},
+        "local": local_pair_verdict(&pair),
+        "warnings": warnings,
+    }))
+}
+
+/// GET /api/pq/pending: pairs needing attention (offline; refresh each via
+/// /api/pq/status?refresh=true for live chain state).
+pub async fn pq_pending(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    AuthSession::require(&state, &headers)?;
+    let db = open_db(&state)?;
+    let pairs = db
+        .list_pairs_in_states(&PENDING_STATES)
+        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    let cfg = state.config();
+    let list: Vec<serde_json::Value> = pairs
+        .iter()
+        .map(|p| {
+            let next_action = match p.state.as_str() {
+                "ready_to_broadcast" => "review, then POST /api/send/broadcast-pair",
+                "commitment_broadcast" | "commitment_in_mempool" | "commitment_confirmed" => {
+                    if p.txr_hex.is_some() {
+                        "broadcast the reveal leg (POST /api/pq/retry)"
+                    } else {
+                        "no TX_R stored; recovery impossible without the original signature"
+                    }
+                }
+                "reveal_broadcast" | "reveal_in_mempool" => "await confirmations (refresh status)",
+                "reveal_failed" => "inspect last_error, then POST /api/pq/retry",
+                "carrier_spent_unexpectedly" => "carriers spent by others; reveal cannot confirm",
+                "recovery_required" => "POST /api/pq/adopt to rebuild the payload, then retry",
+                _ => "refresh status for detail",
+            };
+            serde_json::json!({
+                "txc_txid": p.txc_txid,
+                "txr_txid": p.txr_txid,
+                "mode": p.mode,
+                "algorithm": p.algorithm,
+                "state": p.state,
+                "next_action": next_action,
+                "txc_confirmations": p.txc_confirmations,
+                "txr_confirmations": p.txr_confirmations,
+                "total_fee_koinu": p.txc_fee_koinu.saturating_add(p.txr_fee_koinu),
+                "broadcast_attempts": p.broadcast_attempts,
+                "last_error": p.last_error,
+                "txc_explorer": explorer_tx_url(&cfg, &p.txc_txid),
+                "txr_explorer": p.txr_txid.as_deref().map(|t| explorer_tx_url(&cfg, t)),
+                "updated_at": p.updated_at,
+            })
+        })
+        .collect();
+    Ok(api_json(
+        StatusCode::OK,
+        &serde_json::json!({"pending": list, "count": list.len()}),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct PqStatusQuery {
+    pub txc_txid: String,
+    /// Refresh against the backend first (updates stored state).
+    pub refresh: Option<bool>,
+    /// Also query Dogechain and compare (independent cross-check).
+    pub external: Option<bool>,
+}
+
+/// GET /api/pq/status: full pair detail — payment confirmation and PQ
+/// verification reported SEPARATELY, never conflated.
+pub async fn pq_status(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(q): Query<PqStatusQuery>,
+) -> Result<Response, ApiError> {
+    AuthSession::require(&state, &headers)?;
+    let cfg = state.config();
+    if q.refresh == Some(true) {
+        let db_path = state.db_path.clone();
+        let cfg_c = cfg.clone();
+        let network = state.network;
+        let txc = q.txc_txid.clone();
+        tokio::task::spawn_blocking(move || refresh_pair_inner(&db_path, &cfg_c, network, &txc))
+            .await
+            .map_err(|e| ApiError::internal(&format!("refresh task: {e}")))??;
+    }
+    let db = open_db(&state)?;
+    let pair = db
+        .get_pair(&q.txc_txid)
+        .map_err(|e| ApiError::internal(&e.to_string()))?
+        .ok_or_else(|| ApiError::not_found("no tracked pair with that TX_C"))?;
+    let local = local_pair_verdict(&pair);
+    let mut external_json = serde_json::json!(null);
+    if q.external == Some(true) {
+        let base = cfg
+            .blockchain
+            .dogechain_url
+            .clone()
+            .unwrap_or_else(|| dogechain::DOGECHAIN_BASE.to_string());
+        let txc = pair.txc_txid.clone();
+        let fetched = tokio::task::spawn_blocking(move || {
+            dogechain::fetch_tx(&base, &txc, Duration::from_secs(15))
+        })
+        .await
+        .map_err(|e| ApiError::internal(&format!("dogechain task: {e}")));
+        external_json = match fetched {
+            Ok(Ok(Some(ext))) => {
+                let local_view = dogechain::LocalPqView {
+                    status_name: local["local_status"].as_str().unwrap_or("").to_string(),
+                    commitment_hex: pair.commitment_hex.clone().unwrap_or_default(),
+                    sighash_hex: local["sighash_hex"].as_str().unwrap_or("").to_string(),
+                    pk_len: local["pk_len"].as_u64().unwrap_or(0) as usize,
+                    sig_len: local["sig_len"].as_u64().unwrap_or(0) as usize,
+                };
+                let notes = dogechain::compare_local_vs_external(&local_view, &ext);
+                serde_json::json!({
+                    "available": true,
+                    "status": ext.status,
+                    "role": ext.role,
+                    "algorithm": ext.algorithm,
+                    "commitment_matched": ext.commitment_matched,
+                    "signature_verified": ext.signature_verified,
+                    "reveal_txid": ext.reveal_txid,
+                    "pk_bytes": ext.pk_bytes,
+                    "sig_bytes": ext.sig_bytes,
+                    "parts_present": ext.parts_present,
+                    "parts_total": ext.parts_total,
+                    "confirmations": ext.confirmations,
+                    "externally_verified": ext.is_verified(),
+                    "discrepancies": notes,
+                })
+            }
+            Ok(Ok(None)) => serde_json::json!({
+                "available": true,
+                "status": "unknown_to_explorer",
+                "externally_verified": false,
+                "note": "explorer has no post_quantum section for this txid (unseen or plain tx)",
+            }),
+            Ok(Err(e)) => serde_json::json!({
+                "available": false,
+                "externally_verified": false,
+                "note": format!("external verification unavailable: {e}"),
+            }),
+            Err(e) => serde_json::json!({
+                "available": false,
+                "externally_verified": false,
+                "note": format!("external verification unavailable: {}", e.message()),
+            }),
+        };
+    }
+    Ok(api_json(
+        StatusCode::OK,
+        &serde_json::json!({
+            "txc_txid": pair.txc_txid,
+            "txr_txid": pair.txr_txid,
+            "mode": pair.mode,
+            "algorithm": pair.algorithm,
+            "state": pair.state,
+            // Payment confirmation (classical ECDSA layer) ...
+            "dogecoin_transaction": {
+                "txc_confirmations": pair.txc_confirmations,
+                "txc_height": pair.txc_height,
+                "txr_confirmations": pair.txr_confirmations,
+                "txr_height": pair.txr_height,
+            },
+            // ... reported separately from PQ verification (supplementary).
+            "post_quantum": {
+                "local": local,
+                "commitment_hex": pair.commitment_hex,
+                "sighash_hex": pair.sighash_hex,
+                "carrier_vouts": pair.carrier_vouts(),
+                "carrier_each_koinu": pair.carrier_each_koinu,
+            },
+            "fees": {
+                "txc_fee_koinu": pair.txc_fee_koinu,
+                "txr_fee_koinu": pair.txr_fee_koinu,
+                "total_fee_koinu": pair.txc_fee_koinu.saturating_add(pair.txr_fee_koinu),
+            },
+            "broadcast_attempts": pair.broadcast_attempts,
+            "last_error": pair.last_error,
+            "txc_explorer": explorer_tx_url(&cfg, &pair.txc_txid),
+            "txr_explorer": pair.txr_txid.as_deref().map(|t| explorer_tx_url(&cfg, t)),
+            "external": external_json,
+            "honesty": HONESTY,
+        }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct AdoptReq {
+    pub txc_txid: String,
+    /// Pin the reveal leg explicitly when several stored txs spend TX_C.
+    pub txr_txid: Option<String>,
+    /// Input-0 spent scriptPubKey hex (else derived from the TX_C scriptSig).
+    pub spk0_hex: Option<String>,
+}
+
+/// POST /api/pq/adopt: link already-stored TX_C (+ TX_R) rows into a tracked
+/// pair, rebuilding the recovery payload from bytes. Offline; broadcasts
+/// nothing. Fails honestly when the original signature is unrecoverable.
+pub async fn pq_adopt(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<AdoptReq>,
+) -> Result<Response, ApiError> {
+    Authed::require(&state, &headers)?;
+    let db_path = state.db_path.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        adopt_pair_inner(
+            &db_path,
+            &req.txc_txid,
+            req.txr_txid.as_deref(),
+            req.spk0_hex.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError::internal(&format!("adopt task: {e}")))??;
+    Ok(api_json(StatusCode::CREATED, &out))
+}
+
+/// Adoption engine (blocking, offline). See [`pq_adopt`].
+pub fn adopt_pair_inner(
+    db_path: &str,
+    txc_txid: &str,
+    txr_txid_opt: Option<&str>,
+    spk0_hex_opt: Option<&str>,
+) -> Result<serde_json::Value, ApiError> {
+    let db = Storage::open(db_path).map_err(|e| ApiError::internal(&e.to_string()))?;
+    if db
+        .get_pair(txc_txid)
+        .map_err(|e| ApiError::internal(&e.to_string()))?
+        .is_some()
+    {
+        return Err(ApiError::bad_request(
+            "pair already tracked (see /api/pq/status); adoption is idempotent-safe: nothing changed",
+        ));
+    }
+    let txc_row = db
+        .get_tx(txc_txid)
+        .map_err(|e| ApiError::internal(&e.to_string()))?
+        .ok_or_else(|| ApiError::not_found("no stored TX_C with that txid"))?;
+    let txc_raw = hex::decode(txc_row.raw_hex.trim())
+        .map_err(|_| ApiError::bad_request("stored TX_C is not hex"))?;
+    let txc =
+        parse_legacy(&txc_raw).map_err(|e| ApiError::bad_request(&format!("stored TX_C: {e}")))?;
+    if txc.txid_hex() != txc_txid.to_ascii_lowercase() {
+        return Err(ApiError::bad_request(
+            "stored TX_C bytes hash to a different txid than the row key",
+        ));
+    }
+    let mode = TxMode::parse(&txc_row.mode).ok_or_else(|| {
+        ApiError::bad_request(
+            format!("stored TX_C has an unparsable mode '{}'", txc_row.mode).as_str(),
+        )
+    })?;
+    // Find the reveal leg: pinned txid, else the unique stored tx spending TX_C.
+    let txr_row_opt = match txr_txid_opt {
+        Some(t) => Some(
+            db.get_tx(t)
+                .map_err(|e| ApiError::internal(&e.to_string()))?
+                .ok_or_else(|| ApiError::not_found("no stored TX_R with that txr_txid"))?,
+        ),
+        None => {
+            // Candidates: stored txs spending TX_C. A later payment spend
+            // (e.g. sweeping the change) is NOT a reveal: prefer the
+            // candidate(s) whose inputs spend TX_C *carrier* outputs. Full
+            // verification still runs afterwards — this only disambiguates.
+            let mut serial = txc.txid();
+            serial.reverse();
+            let carriers = crate::transaction::pair::carrier_vouts_of(&txc);
+            let mut carrier_spenders = Vec::new();
+            for row in db
+                .list_txs(1000)
+                .map_err(|e| ApiError::internal(&e.to_string()))?
+            {
+                let Ok(raw) = hex::decode(row.raw_hex.trim()) else {
+                    continue;
+                };
+                let Ok(tx) = parse_legacy(&raw) else {
+                    continue;
+                };
+                // Non-carrier spends (e.g. a later sweep of the payment
+                // output) are never reveal candidates.
+                if !tx.vin.is_empty()
+                    && tx
+                        .vin
+                        .iter()
+                        .all(|i| i.prev_txid == serial && carriers.contains(&i.vout))
+                {
+                    carrier_spenders.push(row);
+                }
+            }
+            if carrier_spenders.len() > 1 {
+                return Err(ApiError::bad_request(
+                    "several stored transactions spend this TX_C's carriers; pass txr_txid to pin the reveal leg",
+                ));
+            }
+            carrier_spenders.into_iter().next()
+        }
+    };
+    // Input-0 script: explicit param, else the pubkey inside the TX_C scriptSig.
+    let input0_spk = match spk0_hex_opt {
+        Some(h) => {
+            hex::decode(h.trim()).map_err(|_| ApiError::bad_request("spk0_hex is not hex"))?
+        }
+        None => input0_spk_from_scriptsig(&txc).ok_or_else(|| {
+            ApiError::bad_request(
+                "cannot derive input-0 script from the TX_C scriptSig; pass spk0_hex",
+            )
+        })?,
+    };
+    if !crate::transaction::sign::verify_p2pkh_input(&txc, 0, &input0_spk) {
+        return Err(ApiError::bad_request(
+            "input-0 script does not match the TX_C signature (wrong spk0)",
+        ));
+    }
+    let txr_raw_opt = txr_row_opt
+        .as_ref()
+        .map(|r| {
+            hex::decode(r.raw_hex.trim())
+                .map_err(|_| ApiError::bad_request("stored TX_R is not hex"))
+        })
+        .transpose()?;
+    let adopted = crate::transaction::pair::adopt_pair_from_stored(
+        &txc_raw,
+        txr_raw_opt.as_deref(),
+        &input0_spk,
+    )
+    .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+    let now = crate::storage::now_unix();
+    let state = if adopted.txr.is_some() {
+        PqState::ReadyToBroadcast
+    } else if mode.wants_reveal() {
+        // Reveal mode but no TX_R bytes: the original randomized signature
+        // is gone and no fresh one could match the commitment.
+        PqState::RecoveryRequired
+    } else {
+        PqState::CommitmentOnly
+    };
+    let pair = PqPair {
+        txc_txid: txc_txid.to_string(),
+        mode: mode.name().to_string(),
+        algorithm: adopted.algorithm.name().to_string(),
+        state: state.name().to_string(),
+        txc_hex: hex::encode(&txc_raw),
+        txr_txid: txr_row_opt.as_ref().map(|r| r.txid_hex.clone()),
+        txr_hex: txr_row_opt.as_ref().map(|r| r.raw_hex.clone()),
+        base_hex: None,
+        sighash_hex: Some(hex::encode(adopted.sighash)),
+        pk_hex: if adopted.pk.is_empty() {
+            None
+        } else {
+            Some(hex::encode(&adopted.pk))
+        },
+        sig_hex: if adopted.sig.is_empty() {
+            None
+        } else {
+            Some(hex::encode(&adopted.sig))
+        },
+        commitment_hex: Some(hex::encode(adopted.commitment)),
+        input0_spk_hex: Some(hex::encode(&input0_spk)),
+        carrier_vouts_json: serde_json::to_string(&adopted.carrier_vouts)
+            .unwrap_or_else(|_| "[]".to_string()),
+        carrier_each_koinu: adopted.carrier_each_koinu,
+        txc_fee_koinu: 0,
+        txr_fee_koinu: adopted.txr_fee_koinu,
+        txc_confirmations: txc_row.confirmations,
+        txr_confirmations: txr_row_opt.as_ref().map(|r| r.confirmations).unwrap_or(0),
+        txc_height: txc_row.block_height,
+        txr_height: txr_row_opt.as_ref().and_then(|r| r.block_height),
+        broadcast_attempts: 0,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+    db.save_pair(&pair)
+        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    let mut warnings = vec![
+        "Adoption reuses the ORIGINAL stored bytes; nothing was re-signed.".to_string(),
+        "Carrier outputs are publicly spendable (anyone-can-spend P2SH); check carrier state via /api/pq/status?refresh=true before broadcasting.".to_string(),
+    ];
+    if state == PqState::RecoveryRequired {
+        warnings.push(
+            "No TX_R bytes found: the original Falcon signature cannot be recovered and the commitment cannot be completed. Do not broadcast a duplicate payment.".to_string(),
+        );
+    }
+    Ok(serde_json::json!({
+        "txc_txid": pair.txc_txid,
+        "txr_txid": pair.txr_txid,
+        "mode": pair.mode,
+        "algorithm": pair.algorithm,
+        "state": pair.state,
+        "commitment_hex": pair.commitment_hex,
+        "sighash_hex": pair.sighash_hex,
+        "pk_len": adopted.pk.len(),
+        "sig_len": adopted.sig.len(),
+        "carrier_vouts": adopted.carrier_vouts,
+        "txr_fee_koinu": pair.txr_fee_koinu,
+        "local": local_pair_verdict(&pair),
+        "warnings": warnings,
+        "next": if state == PqState::ReadyToBroadcast {
+            "review, then POST /api/send/broadcast-pair {txc_txid, confirm:true}"
+        } else {
+            "see warnings; nothing to broadcast"
+        },
+    }))
+}
+
+/// Derive the input-0 P2PKH script from the pubkey push inside its scriptSig.
+fn input0_spk_from_scriptsig(txc: &TxTemplate) -> Option<Vec<u8>> {
+    let vin = txc.vin.first()?;
+    let pushes = crate::transaction::sign::parse_pushes(&vin.script_sig)?;
+    if pushes.len() != 2 || pushes[1].len() != 33 {
+        return None;
+    }
+    Some(wallet::p2pkh_script(&wallet::hash160(&pushes[1])))
+}
+
+#[derive(Deserialize)]
+pub struct RetryReq {
+    pub txc_txid: String,
+    pub confirm: Option<bool>,
+}
+
+/// POST /api/pq/retry: refresh chain state, then broadcast only the legs the
+/// backend cannot see yet (idempotent; never double-pays).
+pub async fn pq_retry(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<RetryReq>,
+) -> Result<Response, ApiError> {
+    Authed::require(&state, &headers)?;
+    if req.confirm != Some(true) {
+        return Err(ApiError::bad_request("retry needs explicit {confirm:true}"));
+    }
+    let cfg = state.config();
+    let network = state.network;
+    let db_path = state.db_path.clone();
+    let txc_txid = req.txc_txid.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let refreshed = refresh_pair_inner(&db_path, &cfg, network, &txc_txid)?;
+        let broadcast = broadcast_pair_inner(&db_path, &cfg, network, &txc_txid, true)?;
+        Ok::<_, ApiError>(serde_json::json!({"refreshed": refreshed, "broadcast": broadcast}))
+    })
+    .await
+    .map_err(|e| ApiError::internal(&format!("retry task: {e}")))??;
+    Ok(api_json(StatusCode::OK, &out))
 }
 
 // ---------------------------------------------------------------------------
@@ -1907,6 +3234,7 @@ fn settings_json(state: &ApiState) -> serde_json::Value {
         "core_rpc_user": cfg.blockchain.core_rpc_user,
         "third_party_url": cfg.blockchain.third_party_url,
         "electrum_url": cfg.blockchain.electrum_url,
+        "dogechain_url": cfg.blockchain.dogechain_url,
         "rpc_password_source": "env DOGECOIN_RPC_PASSWORD (never stored, never returned)",
         "note": "network/mainnet gates are read-only here; edit config.toml + restart for those",
     })
@@ -1927,6 +3255,7 @@ pub struct SettingsUpdate {
     pub core_rpc_user: Option<String>,
     pub third_party_url: Option<String>,
     pub electrum_url: Option<String>,
+    pub dogechain_url: Option<String>,
     pub tx_c_min_koinu: Option<i64>,
     pub tx_r_per_kb_koinu: Option<i64>,
     pub carrier_output_koinu: Option<i64>,
@@ -1975,6 +3304,15 @@ pub async fn settings_update(
             crate::blockchain::electrum::parse_endpoint(u)
                 .map_err(|e| ApiError::bad_request(&format!("bad electrum_url: {e}")))?;
             cfg.blockchain.electrum_url = Some(u.to_string());
+        }
+    }
+    if let Some(u) = req.dogechain_url.as_deref() {
+        if u.is_empty() {
+            cfg.blockchain.dogechain_url = None;
+        } else {
+            crate::blockchain::http::parse_url(u)
+                .map_err(|e| ApiError::bad_request(&format!("bad dogechain_url: {e}")))?;
+            cfg.blockchain.dogechain_url = Some(u.to_string());
         }
     }
     if let Some(v) = req.tx_c_min_koinu {

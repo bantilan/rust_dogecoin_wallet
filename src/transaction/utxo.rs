@@ -54,7 +54,7 @@ impl Selection {
         self.total_koinu
             .checked_sub(spent_koinu)
             .filter(|c| *c >= 0)
-            .ok_or_else(|| TxError::InsufficientFunds {
+            .ok_or(TxError::InsufficientFunds {
                 inputs: self.total_koinu,
                 needed: spent_koinu,
             })

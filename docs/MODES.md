@@ -34,6 +34,42 @@ assumed 1-part shape.
 `reveal-partial`, `reveal-complete`, `fully-verified`, `failed`
 (codes 0–7, see `verification::VerificationStatus`).
 
+## Commit/reveal lifecycle (pair tracking)
+
+Every `*-reveal` build runs one ordered pass (`transaction::pair`):
+sighash TX_BASE → PQ-sign (once) → local PQ-verify → commit → TX_C →
+ECDSA-sign → final TX_C txid → TX_R over the final outpoints (fee from the
+measured size) → joint local verification → persist BOTH legs → broadcast
+TX_C, then TX_R (after explicit approval) → monitor → verify.
+
+Pairs persist in `pq_pairs` (SQLite; public material only — never PQ secret
+keys) with states (`PqState::name`, snake_case):
+
+`draft`, `pq_signature_generated`, `commitment_prepared`, `reveal_prepared`,
+`ready_to_broadcast`, `commitment_broadcast`, `commitment_in_mempool`,
+`reveal_broadcast`, `reveal_in_mempool`, `commitment_confirmed`,
+`reveal_confirmed`, `pq_verification_pending`, `pq_verified`,
+`commitment_only` (explicit `*-commit` shape only — never a silent
+fallback), `reveal_failed`, `commitment_mismatch`, `pq_signature_invalid`,
+`carrier_spent_unexpectedly`, `recovery_required`.
+
+TX_C and TX_R confirm independently (both may land in the same block, as
+the reference pair did in 6488607). Nothing is `pq_verified` from TX_C
+alone. Reorgs demote mined legs back to mempool states.
+
+Endpoints (see `api::routes`): `POST /api/send/broadcast-pair`
+(TX_C-then-TX_R with classification + bounded backoff; TX_R never silently
+skipped), `POST /api/pq/retry` (idempotent: only unseen legs), `GET
+/api/pq/pending`, `GET /api/pq/status?txc_txid=&refresh=&external=`
+(payment confirmation and PQ verification reported separately, plus an
+optional Dogechain cross-check that can only disagree, never overrule the
+local verifier), `POST /api/pq/adopt` (link pre-tracking TX_C/TX_R rows;
+reuses the ORIGINAL bytes, never re-signs — a missing TX_R reports the
+signature unrecoverable instead of inventing one).
+
+Fees are computed from measured sizes (TX_R per-KB floor, TX_C floor,
+1-DOGE carriers); the reference pair's 0.02 DOGE legs are NOT hardcoded.
+
 ## Fee floors (koinu integers, enforced in code)
 
 - TX_C fee ≥ 100_000; TX_R fee ≥ 100_000 per KB (rounded up);

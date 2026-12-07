@@ -44,13 +44,12 @@ pub fn build_reveal_tx(
     let inputs_total = (parts.len() as i64)
         .checked_mul(input_value_each_koinu)
         .ok_or_else(|| TxError::InvalidInput("reveal inputs total overflows".to_string()))?;
-    let dest_value =
-        inputs_total
-            .checked_sub(fee_koinu)
-            .ok_or_else(|| TxError::InsufficientFunds {
-                inputs: inputs_total,
-                needed: fee_koinu,
-            })?;
+    let dest_value = inputs_total
+        .checked_sub(fee_koinu)
+        .ok_or(TxError::InsufficientFunds {
+            inputs: inputs_total,
+            needed: fee_koinu,
+        })?;
     if dest_value < 0 {
         return Err(TxError::InsufficientFunds {
             inputs: inputs_total,

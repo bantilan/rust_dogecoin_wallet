@@ -217,7 +217,7 @@ mod tests {
             let msg = [0x77u8; 32];
             let sig = scheme.sign(kp.sk.as_bytes(), &msg).unwrap();
             assert_eq!(sig.len(), SIGNATURE_LEN);
-            assert_eq!(scheme.verify(&kp.pk, &msg, &sig).unwrap(), true);
+            assert!(scheme.verify(&kp.pk, &msg, &sig).unwrap());
 
             // Tampered message / signature fail.
             assert!(scheme.verify(&kp.pk, &[0x78u8; 32], &sig).is_err());
@@ -250,18 +250,12 @@ mod tests {
     fn malformed_inputs_are_false() {
         let scheme = Dilithium2Scheme::default();
         let msg = [0u8; 32];
-        assert_eq!(
-            scheme
-                .verify(&[0u8; 100], &msg, &[0u8; SIGNATURE_LEN])
-                .unwrap(),
-            false
-        );
-        assert_eq!(
-            scheme
-                .verify(&[0u8; PUBLIC_KEY_LEN], &msg, &[0u8; 100])
-                .unwrap(),
-            false
-        );
+        assert!(!scheme
+            .verify(&[0u8; 100], &msg, &[0u8; SIGNATURE_LEN])
+            .unwrap());
+        assert!(!scheme
+            .verify(&[0u8; PUBLIC_KEY_LEN], &msg, &[0u8; 100])
+            .unwrap());
         assert!(scheme.sign(&[0u8; 100], &msg).is_err());
     }
 }
