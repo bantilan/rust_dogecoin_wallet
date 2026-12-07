@@ -73,6 +73,7 @@ async function boot() {
   try {
     S.status = await api("GET", "/api/status");
     $("honesty").textContent = S.status.honesty || "";
+    $("version").textContent = S.status.version ? ("v" + S.status.version) : "";
     S.network = S.status.network || "testnet";
     var badge = $("netbadge");
     badge.textContent = S.network;

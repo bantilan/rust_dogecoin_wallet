@@ -97,6 +97,7 @@ pub async fn status(State(state): State<ApiState>) -> Response {
         &serde_json::json!({
             "network": format!("{network:?}").to_lowercase(),
             "stage": STAGE,
+            "version": crate::api::VERSION,
             "pqc": ["falcon512", "dilithium2", "raccoong44"],
             "backend": state.config().blockchain.backend,
             "honesty": HONESTY,

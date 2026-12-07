@@ -856,6 +856,16 @@ async fn e2e_http_build_pair_broadcast_and_track() {
     );
     let mut app = router(state);
 
+    // Status carries the baked short-hash version (or "unknown" off-git).
+    let (st, status) = get_json(&mut app, "/api/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let version = status["version"].as_str().unwrap_or("");
+    assert!(
+        version == "unknown"
+            || (version.len() == 7 && version.chars().all(|c| c.is_ascii_hexdigit())),
+        "unexpected version {version:?}"
+    );
+
     // Create + login.
     let (st, _, _) = post_json(
         &mut app,

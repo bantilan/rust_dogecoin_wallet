@@ -14,10 +14,38 @@ fn lib_exists(dir: &str, names: &[&str]) -> bool {
     })
 }
 
+/// Short commit hash for the footer/API version, best-effort: `git` may be
+/// missing (source tarball) — then the version is `unknown`, never a build
+/// failure. Rebuilds are keyed on `.git/HEAD` plus the ref it points at so
+/// a new commit refreshes the baked hash.
+fn emit_git_version() {
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    let mut hash = String::from("unknown");
+    if let Ok(head) = std::fs::read_to_string(".git/HEAD") {
+        let head = head.trim().to_string();
+        if let Some(ref_path) = head.strip_prefix("ref: ") {
+            println!("cargo:rerun-if-changed=.git/{ref_path}");
+        }
+    }
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["rev-parse", "--short=7", "HEAD"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                hash = s;
+            }
+        }
+    }
+    println!("cargo:rustc-env=GIT_COMMIT_HASH={hash}");
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=LIBDOGECOIN_DIR");
     println!("cargo:rerun-if-env-changed=LIBDOGECOIN_NO_LINK");
     println!("cargo:rerun-if-changed=build.rs");
+    emit_git_version();
     // Declare the custom cfg in both linked and stub builds so `cfg()` /
     // `cfg!` uses never trip `unexpected_cfgs` (Stage 2 crypto gates the
     // Raccoon backend on it).

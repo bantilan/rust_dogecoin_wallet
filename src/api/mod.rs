@@ -30,6 +30,14 @@ use crate::config::{Config, Network};
 
 pub const STAGE: &str = "stage4-api-frontend";
 
+/// Short git commit hash baked in by build.rs (`unknown` when git is
+/// unavailable). Shown in the UI footer and `/api/status` so deployments
+/// are identifiable at a glance.
+pub const VERSION: &str = match option_env!("GIT_COMMIT_HASH") {
+    Some(h) => h,
+    None => "unknown",
+};
+
 /// Phase-1 honesty banner: shown by the frontend on every page and returned
 /// by the endpoints whose results could be misread as consensus guarantees.
 pub const HONESTY: &str = "Phase-1 experiment: PQ proofs are supplementary, not consensus-enforced; never quantum-proof. Testnet default.";
