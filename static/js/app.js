@@ -57,7 +57,7 @@ document.querySelectorAll("#nav button").forEach(function (b) {
     b.classList.add("active");
     document.querySelectorAll(".page").forEach(function (p) { p.classList.remove("active"); });
     $("page-" + b.dataset.page).classList.add("active");
-    if (b.dataset.page === "send") refreshFeeHint();
+    if (b.dataset.page === "send") refreshFeeHint(true);
     if (b.dataset.page === "sweep") loadSweepAddrs();
     if (b.dataset.page === "receive") loadReceive();
     if (b.dataset.page === "pqkeys") loadPqKeys();
@@ -247,29 +247,44 @@ $("send-amount").addEventListener("input", function () {
   $("send-amount-doge").textContent = "= " + koinuToDoge($("send-amount").value);
 });
 
-// Recommended TX_C fee for the selected mode (live floor from /api/estimate,
-// plus reveal/carrier context for *-reveal modes). Silent on failure.
-async function refreshFeeHint() {
+// Fee auto-estimate: whenever the algorithm or shape changes, fetch the
+// live recommendation and fill the fee box — until the user types their
+// own fee, which is then respected until the next choice change.
+S.feeManual = false;
+
+async function refreshFeeHint(autofill) {
   try {
     var e = await api("POST", "/api/estimate", { mode: sendMode() });
     S.recFee = e.tx_c_fee_floor_koinu;
-    var t = "Recommended TX_C fee: " + e.tx_c_fee_floor_koinu + " koinu";
+    if (autofill && !S.feeManual) $("send-fee").value = e.tx_c_fee_floor_koinu;
+    var typed = Number($("send-fee").value);
+    var base = (S.feeManual && isFinite(typed) && typed > 0) ? typed : e.tx_c_fee_floor_koinu;
+    var t = "TX_C fee " + base + " koinu" + (S.feeManual ? " (yours)" : " (auto)");
     if (e.tx_r_fee_max_koinu > 0) {
-      t += "; reveal later adds TX_R ≈ " + e.tx_r_fee_min_koinu + "–" +
+      var lo = base + e.tx_r_fee_min_koinu;
+      var hi = base + e.tx_r_fee_max_koinu;
+      t += "; reveal adds TX_R ≈ " + e.tx_r_fee_min_koinu + "–" +
         e.tx_r_fee_max_koinu + " koinu + carriers " + e.carrier_total_min_koinu +
-        "–" + e.carrier_total_max_koinu + " koinu";
+        "–" + e.carrier_total_max_koinu + " koinu (refundable)" +
+        "; est. total ≈ " + lo + "–" + hi + " koinu";
     }
     $("send-fee-hint").textContent = t;
   } catch (err) { /* server unreachable; leave hint blank */ }
 }
 
 $("send-fee-rec").addEventListener("click", async function () {
-  await refreshFeeHint();
-  if (S.recFee != null) $("send-fee").value = S.recFee;
+  S.feeManual = false;
+  refreshFeeHint(true);
 });
 
+$("send-fee").addEventListener("input", function () { S.feeManual = true; });
+$("send-fee").addEventListener("change", function () { refreshFeeHint(false); });
+
 ["send-algo", "send-shape"].forEach(function (id) {
-  $(id).addEventListener("change", refreshFeeHint);
+  $(id).addEventListener("change", function () {
+    S.feeManual = false;
+    refreshFeeHint(true);
+  });
 });
 
 async function refreshPqSelects() {
