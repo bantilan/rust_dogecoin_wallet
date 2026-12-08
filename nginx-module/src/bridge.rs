@@ -33,12 +33,15 @@ pub struct GlobalOpts {
     pub mainnet: bool,
     /// None = [`rust_dogecoin_wallet::api::resolve_static_dir`].
     pub static_dir: Option<String>,
+    /// Forces the settings kill-switch on (OR-ed with the config file).
+    pub disable_settings: bool,
 }
 
 static GLOBAL_OPTS: Mutex<GlobalOpts> = Mutex::new(GlobalOpts {
     config_path: None,
     mainnet: false,
     static_dir: None,
+    disable_settings: false,
 });
 
 fn opts_lock() -> std::sync::MutexGuard<'static, GlobalOpts> {
@@ -60,6 +63,11 @@ pub fn set_mainnet(on: bool) {
 /// `dogecoin_pq_wallet_static <path>;` (http context).
 pub fn set_static_dir(path: &str) {
     opts_lock().static_dir = Some(path.to_string());
+}
+
+/// `dogecoin_pq_wallet_disable_settings on|off;` (http context).
+pub fn set_disable_settings(on: bool) {
+    opts_lock().disable_settings = on;
 }
 
 struct App {
@@ -98,7 +106,10 @@ impl WalletResponse {
 /// (never a worker crash, never a secret leak).
 fn build_app() -> Result<axum::Router, String> {
     let opts = opts_lock().clone();
-    let cfg = Config::load(opts.config_path.as_deref()).map_err(|e| format!("config: {e:#}"))?;
+    let mut cfg =
+        Config::load(opts.config_path.as_deref()).map_err(|e| format!("config: {e:#}"))?;
+    // Fail-closed OR: either the config file or the directive disables settings.
+    cfg.security.disable_settings |= opts.disable_settings;
     let network = cfg
         .effective_network(opts.mainnet)
         .map_err(|e| format!("network: {e:#}"))?;

@@ -38,6 +38,11 @@ argon2_p_cost = 1
 # auto-broadcast on mainnet.
 require_broadcast_confirm = true
 allow_mainnet_broadcast = false
+# Hardening: block the settings surface over HTTP (settings view/update,
+# backup export/import). Recovery is out-of-band: edit this file and
+# restart. The nginx module can also force it via
+# `dogecoin_pq_wallet_disable_settings on;`.
+disable_settings = false
 
 [pqc]
 # Preferred PQ algorithm for new commitments: "falcon512" | "dilithium2" | "raccoong44".

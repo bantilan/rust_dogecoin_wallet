@@ -112,6 +112,14 @@ pub struct SecurityConfig {
     /// Master kill-switch for mainnet broadcast (tests must keep false).
     #[serde(default)]
     pub allow_mainnet_broadcast: bool,
+    /// Hardening switch: disables the settings surface (settings view/update
+    /// and backup export/import) over HTTP. Intended for hosted servers
+    /// where whole-wallet export behind a login session is unwanted.
+    /// Recovery is out-of-band: edit the config file and restart (the
+    /// update endpoint itself is blocked while set). The nginx module can
+    /// also force this via `dogecoin_pq_wallet_disable_settings on;`.
+    #[serde(default)]
+    pub disable_settings: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +254,7 @@ impl Default for SecurityConfig {
             argon2_p_cost: default_p_cost(),
             require_broadcast_confirm: true,
             allow_mainnet_broadcast: false,
+            disable_settings: false,
         }
     }
 }

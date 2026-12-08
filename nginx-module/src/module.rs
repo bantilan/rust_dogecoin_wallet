@@ -5,7 +5,7 @@
 //! [`crate::bridge`], which this layer feeds with plain bytes.
 //!
 //! Layout: one content-phase handler (declines unless `dogecoin_pq_wallet
-//! on;` is set for the location), five directives, and an in-memory
+//! on;` is set for the location), six directives, and an in-memory
 //! response writer. Error paths log one line to the nginx error log and
 //! answer with a JSON error body, matching the standalone server.
 
@@ -49,6 +49,7 @@ static DOGE_CONFIG: &[u8; 26] = b"dogecoin_pq_wallet_config\0";
 static DOGE_MAINNET: &[u8; 27] = b"dogecoin_pq_wallet_mainnet\0";
 static DOGE_STATIC: &[u8; 26] = b"dogecoin_pq_wallet_static\0";
 static DOGE_STRIP: &[u8; 32] = b"dogecoin_pq_wallet_strip_prefix\0";
+static DOGE_NOSETTINGS: &[u8; 36] = b"dogecoin_pq_wallet_disable_settings\0";
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -258,6 +259,31 @@ pub unsafe extern "C" fn set_mainnet(
         {
             Some("on") => bridge::set_mainnet(true),
             Some("off") => bridge::set_mainnet(false),
+            _ => return NGX_CONF_ERROR,
+        }
+        NGX_CONF_OK
+    }
+}
+
+/// `dogecoin_pq_wallet_disable_settings on|off;` (http context).
+///
+/// # Safety
+///
+/// Standard directive-setter contract.
+pub unsafe extern "C" fn set_disable_settings(
+    cf: *mut ngx_conf_t,
+    _cmd: *mut ngx_command_t,
+    _conf: *mut c_void,
+) -> *mut c_char {
+    // SAFETY: caller guarantees the contract.
+    unsafe {
+        match conf_args(cf)
+            .get(1)
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("on") => bridge::set_disable_settings(true),
+            Some("off") => bridge::set_disable_settings(false),
             _ => return NGX_CONF_ERROR,
         }
         NGX_CONF_OK
@@ -644,8 +670,8 @@ unsafe fn serve_response(
 // Module statics (FFI roots; live-tested through real nginx)
 // ---------------------------------------------------------------------------
 
-/// Directive table (5 directives + null).
-pub static mut DOGE_COMMANDS: [ngx_command_t; 6] = [
+/// Directive table (6 directives + null).
+pub static mut DOGE_COMMANDS: [ngx_command_t; 7] = [
     ngx_command_t {
         name: ngx_str_t {
             len: 18,
@@ -690,6 +716,17 @@ pub static mut DOGE_COMMANDS: [ngx_command_t; 6] = [
         },
         type_: NGX_HTTP_MAIN_CONF as ngx_uint_t | NGX_CONF_TAKE1 as ngx_uint_t,
         set: Some(set_static_dir),
+        conf: 0,
+        offset: 0,
+        post: ptr::null_mut(),
+    },
+    ngx_command_t {
+        name: ngx_str_t {
+            len: 35,
+            data: DOGE_NOSETTINGS.as_ptr() as *mut u8,
+        },
+        type_: NGX_HTTP_MAIN_CONF as ngx_uint_t | NGX_CONF_TAKE1 as ngx_uint_t,
+        set: Some(set_disable_settings),
         conf: 0,
         offset: 0,
         post: ptr::null_mut(),

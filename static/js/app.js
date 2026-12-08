@@ -84,6 +84,13 @@ async function boot() {
     // Recipient hint follows the active network (validation is server-side).
     $("send-to").placeholder = S.network === "mainnet" ? "mainnet address (D…)" :
       S.network === "regtest" ? "regtest address" : "testnet address (m/n…)";
+    // Hardened servers disable the settings surface; the API 403s regardless.
+    if (S.status.settings_disabled) {
+      var sbtn = document.querySelector("button[data-page='settings']");
+      if (sbtn) sbtn.style.display = "none";
+      $("page-settings").innerHTML =
+        "<h2>Settings</h2><p class='bad'>Disabled by server policy (disable_settings).</p>";
+    }
   } catch (e) {
     $("honesty").textContent = "Cannot reach the wallet server: " + e.message;
     return;

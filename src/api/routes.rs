@@ -47,6 +47,18 @@ fn open_db(state: &ApiState) -> Result<Storage, ApiError> {
     Storage::open(&state.db_path).map_err(|e| ApiError::internal(&e.to_string()))
 }
 
+/// Settings kill-switch: set via config file (`[security] disable_settings`)
+/// and/or forced by the nginx module directive (overlaid into the config at
+/// worker init). While set, the whole settings surface is blocked.
+fn require_settings_enabled(state: &ApiState) -> Result<(), ApiError> {
+    if state.config().security.disable_settings {
+        return Err(ApiError::forbidden(
+            "settings are disabled by server policy (disable_settings)",
+        ));
+    }
+    Ok(())
+}
+
 fn kdf_from_state(state: &ApiState) -> Result<KdfParams, ApiError> {
     let cfg = state.config();
     KdfParams::new(
@@ -124,6 +136,7 @@ pub async fn status(State(state): State<ApiState>) -> Response {
             "network": format!("{network:?}").to_lowercase(),
             "stage": STAGE,
             "version": crate::api::VERSION,
+            "settings_disabled": state.config().security.disable_settings,
             "pqc": ["falcon512", "dilithium2", "raccoong44"],
             "backend": state.config().blockchain.backend,
             "honesty": HONESTY,
@@ -3811,6 +3824,7 @@ pub async fn settings_get(
     State(state): State<ApiState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    require_settings_enabled(&state)?;
     AuthSession::require(&state, &headers)?;
     Ok(api_json(StatusCode::OK, &settings_json(&state)))
 }
@@ -3836,6 +3850,7 @@ pub async fn settings_update(
     headers: HeaderMap,
     Json(req): Json<SettingsUpdate>,
 ) -> Result<Response, ApiError> {
+    require_settings_enabled(&state)?;
     Authed::require(&state, &headers)?;
     let mut cfg = state.config();
     if let Some(b) = req.backend.as_deref() {
@@ -3950,6 +3965,7 @@ pub async fn backup_export(
     headers: HeaderMap,
     Json(req): Json<BackupExportReq>,
 ) -> Result<Response, ApiError> {
+    require_settings_enabled(&state)?;
     Authed::require(&state, &headers)?;
     if req.envelope_password.is_empty() {
         return Err(ApiError::bad_request("envelope_password is required"));
@@ -4018,6 +4034,7 @@ pub async fn backup_import(
     headers: HeaderMap,
     Json(req): Json<BackupImportReq>,
 ) -> Result<Response, ApiError> {
+    require_settings_enabled(&state)?;
     Authed::require(&state, &headers)?;
     if req.envelope_password.is_empty() {
         return Err(ApiError::bad_request("envelope_password is required"));

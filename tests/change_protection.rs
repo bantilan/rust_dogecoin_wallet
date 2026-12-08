@@ -1315,3 +1315,72 @@ async fn concurrent_builds_reserve_distinct_change() {
     assert_eq!(db.peek_change_index("w").unwrap(), 2);
     let _ = std::fs::remove_file(&db_path);
 }
+
+// ---------------------------------------------------------------------------
+// Settings kill-switch
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn disable_settings_blocks_settings_surface_only() {
+    let db_path = temp_db("nosettings");
+    let mut cfg = test_config(&db_path);
+    cfg.security.disable_settings = true;
+    let state = ApiState::new(
+        cfg,
+        "config.toml".to_string(),
+        Network::Testnet,
+        PathBuf::from("static"),
+    );
+    let mut app = router(state);
+    // Public status advertises the policy.
+    let (st, status) = get_json(&mut app, "/api/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status["settings_disabled"], true);
+    // Log in (auth itself is unaffected).
+    let (st, _) = post_json(
+        &mut app,
+        "/api/wallet/create",
+        &serde_json::json!({"name": "w", "password": "pw123456"}),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, login) = post_json(
+        &mut app,
+        "/api/auth/login",
+        &serde_json::json!({"wallet": "w", "password": "pw123456"}),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let auth = Client {
+        cookie: login["_cookie"].as_str().unwrap().to_string(),
+        csrf: login["csrf_token"].as_str().unwrap().to_string(),
+    };
+    // All four settings endpoints refuse with 403.
+    let (st, _) = get_json(&mut app, "/api/settings", Some(&auth)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    for (path, body) in [
+        (
+            "/api/settings/update",
+            serde_json::json!({"auto_change": false}),
+        ),
+        (
+            "/api/backup/export",
+            serde_json::json!({"envelope_password": "x"}),
+        ),
+        (
+            "/api/backup/import",
+            serde_json::json!({"envelope_password": "x", "backup": {}}),
+        ),
+    ] {
+        let (st, _) = post_json(&mut app, path, &body, Some(&auth)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path} not blocked");
+    }
+    // Everything else keeps working.
+    let (st, _) = get_json(&mut app, "/api/dashboard", Some(&auth)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = get_json(&mut app, "/api/exposure/summary", Some(&auth)).await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = std::fs::remove_file(&db_path);
+}

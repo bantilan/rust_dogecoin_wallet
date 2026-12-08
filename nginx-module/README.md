@@ -57,6 +57,7 @@ http {
     dogecoin_pq_wallet_config /home/gamingph/Projects/DogecoinRustWallet/config.toml;
     dogecoin_pq_wallet_mainnet off;   # acts as the CLI --mainnet flag
     dogecoin_pq_wallet_static /home/gamingph/Projects/DogecoinRustWallet/static;
+    # dogecoin_pq_wallet_disable_settings on;   # block settings + backup export over HTTP
 
     server {
         listen 127.0.0.1:8080;   # loopback only: this is a wallet with keys
