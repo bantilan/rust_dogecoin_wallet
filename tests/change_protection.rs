@@ -393,7 +393,7 @@ async fn manual_change_override_warns_on_foreign_address() {
         &mut s.app,
         "/api/wallet/create",
         &serde_json::json!({"name": "w2", "password": "pw123456"}),
-        None,
+        Some(&s.auth),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -970,7 +970,7 @@ async fn legacy_and_bip44_wallets_derive_different_keys() {
         &mut s.app,
         "/api/wallet/create",
         &serde_json::json!({"name": "hd", "password": "pw123456", "derivation": "bip44"}),
-        None,
+        Some(&s.auth),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -1383,4 +1383,128 @@ async fn disable_settings_blocks_settings_surface_only() {
     let (st, _) = get_json(&mut app, "/api/exposure/summary", Some(&auth)).await;
     assert_eq!(st, StatusCode::OK);
     let _ = std::fs::remove_file(&db_path);
+}
+
+// ---------------------------------------------------------------------------
+// Locked-down public surface (default) vs explicit public mode
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn locked_by_default_with_bootstrap_first_wallet() {
+    let db_path = temp_db("locked");
+    let cfg = test_config(&db_path);
+    assert!(!cfg.security.public_endpoints);
+    let state = ApiState::new(
+        cfg,
+        "config.toml".to_string(),
+        Network::Testnet,
+        PathBuf::from("static"),
+    );
+    let mut app = router(state);
+    // Lists + benchmark refuse strangers.
+    for path in ["/api/wallet/list", "/api/tx/list", "/api/benchmark"] {
+        let (st, _) = get_json(&mut app, path, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{path} is open");
+    }
+    // First wallet bootstraps anonymously; the second needs a login.
+    let (st, _) = post_json(
+        &mut app,
+        "/api/wallet/create",
+        &serde_json::json!({"name": "w1", "password": "pw123456"}),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = post_json(
+        &mut app,
+        "/api/wallet/create",
+        &serde_json::json!({"name": "w2", "password": "pw123456"}),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, login) = post_json(
+        &mut app,
+        "/api/auth/login",
+        &serde_json::json!({"wallet": "w1", "password": "pw123456"}),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let auth = Client {
+        cookie: login["_cookie"].as_str().unwrap().to_string(),
+        csrf: login["csrf_token"].as_str().unwrap().to_string(),
+    };
+    let (st, _) = post_json(
+        &mut app,
+        "/api/wallet/create",
+        &serde_json::json!({"name": "w2", "password": "pw123456"}),
+        Some(&auth),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    // Logged-in sessions see everything.
+    for path in ["/api/wallet/list", "/api/tx/list", "/api/benchmark"] {
+        let (st, _) = get_json(&mut app, path, Some(&auth)).await;
+        assert_eq!(st, StatusCode::OK, "{path} broke for sessions");
+    }
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn public_mode_restores_open_surface_explicitly() {
+    let db_path = temp_db("openmode");
+    let mut cfg = test_config(&db_path);
+    cfg.security.public_endpoints = true;
+    let state = ApiState::new(
+        cfg,
+        "config.toml".to_string(),
+        Network::Testnet,
+        PathBuf::from("static"),
+    );
+    let mut app = router(state);
+    let (st, status) = get_json(&mut app, "/api/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status["public_endpoints"], true);
+    for path in ["/api/wallet/list", "/api/tx/list", "/api/benchmark"] {
+        let (st, _) = get_json(&mut app, path, None).await;
+        assert_eq!(st, StatusCode::OK, "{path} not open in public mode");
+    }
+    // Open creation without bootstrap limits.
+    for name in ["w1", "w2"] {
+        let (st, _) = post_json(
+            &mut app,
+            "/api/wallet/create",
+            &serde_json::json!({"name": name, "password": "pw123456"}),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn tx_detail_hides_local_provenance_from_strangers() {
+    let mut s = setup("detailgate", None).await;
+    let (st, built) = post_json(
+        &mut s.app,
+        "/api/send/build",
+        &serde_json::json!({
+            "to": s.addr1, "amount_koinu": 100_000_000, "mode": "standard",
+        }),
+        Some(&s.auth),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let txid = built["txc_txid"].as_str().unwrap().to_string();
+    // Stranger: local-only txid is unresolvable (mock backend knows nothing).
+    let (st, _) = get_json(&mut s.app, &format!("/api/tx/{txid}"), None).await;
+    assert_ne!(st, StatusCode::OK);
+    // Owner session: full local detail incl. tracked flag.
+    let (st, detail) = get_json(&mut s.app, &format!("/api/tx/{txid}"), Some(&s.auth)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail["source"], "local-db");
+    assert_eq!(detail["local"]["tracked"], true);
+    let _ = std::fs::remove_file(&s.db_path);
 }

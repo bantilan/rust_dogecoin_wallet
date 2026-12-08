@@ -35,6 +35,8 @@ pub struct GlobalOpts {
     pub static_dir: Option<String>,
     /// Forces the settings kill-switch on (OR-ed with the config file).
     pub disable_settings: bool,
+    /// Forces the legacy open surface on (OR-ed with the config file).
+    pub public_endpoints: bool,
 }
 
 static GLOBAL_OPTS: Mutex<GlobalOpts> = Mutex::new(GlobalOpts {
@@ -42,6 +44,7 @@ static GLOBAL_OPTS: Mutex<GlobalOpts> = Mutex::new(GlobalOpts {
     mainnet: false,
     static_dir: None,
     disable_settings: false,
+    public_endpoints: false,
 });
 
 fn opts_lock() -> std::sync::MutexGuard<'static, GlobalOpts> {
@@ -68,6 +71,11 @@ pub fn set_static_dir(path: &str) {
 /// `dogecoin_pq_wallet_disable_settings on|off;` (http context).
 pub fn set_disable_settings(on: bool) {
     opts_lock().disable_settings = on;
+}
+
+/// `dogecoin_pq_wallet_public_endpoints on|off;` (http context).
+pub fn set_public_endpoints(on: bool) {
+    opts_lock().public_endpoints = on;
 }
 
 struct App {
@@ -110,6 +118,8 @@ fn build_app() -> Result<axum::Router, String> {
         Config::load(opts.config_path.as_deref()).map_err(|e| format!("config: {e:#}"))?;
     // Fail-closed OR: either the config file or the directive disables settings.
     cfg.security.disable_settings |= opts.disable_settings;
+    // Explicit opt-in OR: either side can open the legacy public surface.
+    cfg.security.public_endpoints |= opts.public_endpoints;
     let network = cfg
         .effective_network(opts.mainnet)
         .map_err(|e| format!("network: {e:#}"))?;

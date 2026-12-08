@@ -55,6 +55,17 @@ The version is fixed at wallet creation; old wallets are unaffected.
 Backups are v2 envelopes (wallets + addresses + pairs; v1 imports still
 accepted), restoring counters so change indices are never reused.
 
+## Hardening switches
+
+- `disable_settings` (config `[security]` or nginx
+  `dogecoin_pq_wallet_disable_settings`): blocks settings view/update and
+  backup export/import over HTTP (403). Recovery is out-of-band.
+- `public_endpoints` (default off; config or nginx
+  `dogecoin_pq_wallet_public_endpoints`): when off, wallet/tx lists,
+  benchmark and wallet creation need a login — except bootstrapping the
+  very first wallet — and tx detail hides local bytes/provenance from
+  strangers. Turn on only for a deliberately public explorer.
+
 ## Verification statuses (8)
 
 `unknown`, `commitment-missing`, `commitment-match`, `commitment-mismatch`,

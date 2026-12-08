@@ -43,6 +43,12 @@ allow_mainnet_broadcast = false
 # restart. The nginx module can also force it via
 # `dogecoin_pq_wallet_disable_settings on;`.
 disable_settings = false
+# Legacy open surface (wallet/tx lists, benchmark, open wallet creation).
+# Default false: those need a login (creation stays open only to bootstrap
+# the very first wallet). Set true only for a deliberately public explorer.
+# The nginx module can also force it via
+# `dogecoin_pq_wallet_public_endpoints on;`.
+public_endpoints = false
 
 [pqc]
 # Preferred PQ algorithm for new commitments: "falcon512" | "dilithium2" | "raccoong44".

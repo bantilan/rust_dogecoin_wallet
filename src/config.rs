@@ -120,6 +120,14 @@ pub struct SecurityConfig {
     /// also force this via `dogecoin_pq_wallet_disable_settings on;`.
     #[serde(default)]
     pub disable_settings: bool,
+    /// Opt-in to the legacy open surface: wallet list, tx list, benchmark
+    /// and wallet creation without login. Default false (locked down):
+    /// those endpoints require a session, and wallet creation is allowed
+    /// anonymously only to bootstrap the very first wallet. The nginx
+    /// module can also force this via
+    /// `dogecoin_pq_wallet_public_endpoints on;`.
+    #[serde(default)]
+    pub public_endpoints: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,6 +263,7 @@ impl Default for SecurityConfig {
             require_broadcast_confirm: true,
             allow_mainnet_broadcast: false,
             disable_settings: false,
+            public_endpoints: false,
         }
     }
 }

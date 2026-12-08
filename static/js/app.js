@@ -117,14 +117,24 @@ function renderAuth() {
       try { await api("POST", "/api/auth/logout"); } catch (e) {}
       S.wallet = null; S.csrf = null; S.pqKeys = [];
       renderAuth();
-      $("loginpanel").style.display = "";
+      $("loginform").style.display = "";
       loadDashboard();
     });
-    $("loginpanel").style.display = "none";
+    $("loginform").style.display = "none";
   } else {
     box.textContent = "not logged in";
-    $("loginpanel").style.display = "";
+    $("loginform").style.display = "";
   }
+}
+
+function loginWalletName() {
+  return $("login-wallet-text").style.display === "none" ?
+    $("login-wallet").value : $("login-wallet-text").value.trim();
+}
+
+function setLoginWalletName(name) {
+  $("login-wallet").value = name;
+  $("login-wallet-text").value = name;
 }
 
 async function refreshWalletList() {
@@ -137,14 +147,21 @@ async function refreshWalletList() {
       o.value = w; o.textContent = w;
       sel.appendChild(o);
     });
-  } catch (e) { /* server down; boot already reported */ }
+    sel.style.display = "";
+    $("login-wallet-text").style.display = "none";
+  } catch (e) {
+    // Locked-down servers hide the wallet list: type the name instead.
+    // (A down server looks the same here; boot already reported that.)
+    $("login-wallet").style.display = "none";
+    $("login-wallet-text").style.display = "";
+  }
 }
 
 $("login-btn").addEventListener("click", async function () {
   setMsg("login-msg", "Logging in…");
   try {
     var d = await api("POST", "/api/auth/login", {
-      wallet: $("login-wallet").value,
+      wallet: loginWalletName(),
       password: $("login-password").value,
     });
     $("login-password").value = "";
@@ -171,7 +188,7 @@ $("create-btn").addEventListener("click", async function () {
     $("create-password").value = "";
     setMsg("login-msg", "Created wallet '" + esc(d.name) + "' (" + esc(d.derivation) + "), address0 " + esc(d.address0) + ". Now log in.", "ok");
     await refreshWalletList();
-    $("login-wallet").value = d.name;
+    setLoginWalletName(d.name);
   } catch (e) {
     setMsg("login-msg", "Create failed: " + esc(e.message), "bad");
   }
@@ -834,7 +851,7 @@ $("ex-btn").addEventListener("click", async function () {
       "<div class='kv'><dt>source</dt><dd>" + esc(d.source) + "</dd><dt>size</dt><dd>" +
       esc(d.size_bytes) + " bytes</dd><dt>carriers</dt><dd>" + esc(d.carriers.count) +
       " (" + esc(d.carriers.total_koinu) + " koinu)</dd><dt>tracked</dt><dd>" +
-      esc(d.local.tracked ? (d.local.mode + ", " + d.local.confirmations + " conf") : "no") +
+      esc(d.local ? (d.local.tracked ? (d.local.mode + ", " + d.local.confirmations + " conf") : "no") : "hidden (log in)") +
       "</dd></div>" + op + rev +
       "<h4>Inputs</h4><table><tr><th>#</th><th>prev</th><th>kind</th><th>ecdsa</th></tr>" + ins + "</table>" +
       "<h4>Outputs</h4><table><tr><th>#</th><th>koinu</th><th>script</th></tr>" + outs + "</table></div>";

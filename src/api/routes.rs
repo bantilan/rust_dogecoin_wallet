@@ -47,6 +47,14 @@ fn open_db(state: &ApiState) -> Result<Storage, ApiError> {
     Storage::open(&state.db_path).map_err(|e| ApiError::internal(&e.to_string()))
 }
 
+/// Legacy open surface (wallet/tx lists, benchmark, open creation).
+/// Default false: those endpoints require a session. Enabled via config
+/// file (`[security] public_endpoints`) and/or the nginx module directive
+/// (overlaid into the config at worker init).
+fn public_endpoints(state: &ApiState) -> bool {
+    state.config().security.public_endpoints
+}
+
 /// Settings kill-switch: set via config file (`[security] disable_settings`)
 /// and/or forced by the nginx module directive (overlaid into the config at
 /// worker init). While set, the whole settings surface is blocked.
@@ -137,6 +145,7 @@ pub async fn status(State(state): State<ApiState>) -> Response {
             "stage": STAGE,
             "version": crate::api::VERSION,
             "settings_disabled": state.config().security.disable_settings,
+            "public_endpoints": public_endpoints(&state),
             "pqc": ["falcon512", "dilithium2", "raccoong44"],
             "backend": state.config().blockchain.backend,
             "honesty": HONESTY,
@@ -431,8 +440,22 @@ pub struct WalletCreateReq {
 
 pub async fn wallet_create(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Json(req): Json<WalletCreateReq>,
 ) -> Result<Response, ApiError> {
+    // Locked down by default: anonymous creation is allowed only to
+    // bootstrap the very first wallet (else nobody could ever start);
+    // afterwards it needs a login, unless public mode is explicitly on.
+    if !public_endpoints(&state) {
+        let db = open_db(&state)?;
+        let empty = db
+            .list_wallets()
+            .map_err(|e| ApiError::internal(&e.to_string()))?
+            .is_empty();
+        if !empty {
+            Authed::require(&state, &headers)?;
+        }
+    }
     if req.name.is_empty() || req.password.is_empty() {
         return Err(ApiError::bad_request("name and password are required"));
     }
@@ -494,7 +517,13 @@ pub async fn wallet_create(
 }
 
 /// Wallet names only (public data, needed for the login dropdown).
-pub async fn wallet_list(State(state): State<ApiState>) -> Result<Response, ApiError> {
+pub async fn wallet_list(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if !public_endpoints(&state) {
+        AuthSession::require(&state, &headers)?;
+    }
     let db = open_db(&state)?;
     let names = db
         .list_wallets()
@@ -3378,8 +3407,12 @@ pub struct TxListQuery {
 
 pub async fn tx_list(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Query(q): Query<TxListQuery>,
 ) -> Result<Response, ApiError> {
+    if !public_endpoints(&state) {
+        AuthSession::require(&state, &headers)?;
+    }
     let db = open_db(&state)?;
     let txs = db
         .list_txs(q.limit.unwrap_or(50).min(200))
@@ -3413,6 +3446,7 @@ fn resolve_raw_hex(
     state: &ApiState,
     txid: &str,
     raw_override: Option<&str>,
+    include_local: bool,
 ) -> Result<(String, String), ApiError> {
     if let Some(raw) = raw_override {
         let raw = raw.trim();
@@ -3421,12 +3455,14 @@ fn resolve_raw_hex(
         }
         return Ok((raw.to_string(), "pasted".to_string()));
     }
-    let db = open_db(state)?;
-    if let Some(t) = db
-        .get_tx(txid)
-        .map_err(|e| ApiError::internal(&e.to_string()))?
-    {
-        return Ok((t.raw_hex, "local-db".to_string()));
+    if include_local {
+        let db = open_db(state)?;
+        if let Some(t) = db
+            .get_tx(txid)
+            .map_err(|e| ApiError::internal(&e.to_string()))?
+        {
+            return Ok((t.raw_hex, "local-db".to_string()));
+        }
     }
     let cfg = state.config();
     match cfg.blockchain.backend.as_str() {
@@ -3530,10 +3566,14 @@ fn script_kind(spk: &[u8], prefix: u8) -> serde_json::Value {
 
 pub async fn tx_detail(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     Path(txid): Path<String>,
     Query(q): Query<TxDetailQuery>,
 ) -> Result<Response, ApiError> {
-    let (raw_hex, source) = resolve_raw_hex(&state, &txid, q.raw.as_deref())?;
+    // Local bytes + tracked flag stay private: logged-in sessions (or
+    // explicit public mode) see them; strangers get provider/pasted data.
+    let include_local = public_endpoints(&state) || AuthSession::require(&state, &headers).is_ok();
+    let (raw_hex, source) = resolve_raw_hex(&state, &txid, q.raw.as_deref(), include_local)?;
     let raw = hex::decode(&raw_hex).map_err(|_| ApiError::bad_request("stored raw is not hex"))?;
     let tx =
         parse_legacy(&raw).map_err(|e| ApiError::bad_request(&format!("cannot parse tx: {e}")))?;
@@ -3650,10 +3690,22 @@ pub async fn tx_detail(
         });
     }
 
-    let db = open_db(&state)?;
-    let local = db
-        .get_tx(&tx.txid_hex())
-        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    let local_json = if include_local {
+        let db = open_db(&state)?;
+        let local = db
+            .get_tx(&tx.txid_hex())
+            .map_err(|e| ApiError::internal(&e.to_string()))?;
+        local
+            .map(|t| {
+                serde_json::json!({
+                    "tracked": true, "mode": t.mode,
+                    "confirmations": t.confirmations, "block_height": t.block_height,
+                })
+            })
+            .unwrap_or(serde_json::json!({"tracked": false}))
+    } else {
+        serde_json::Value::Null
+    };
     Ok(api_json(
         StatusCode::OK,
         &serde_json::json!({
@@ -3668,10 +3720,7 @@ pub async fn tx_detail(
             "opreturn": opreturn,
             "carriers": {"count": carrier_count, "total_koinu": carrier_total},
             "reveal": reveal,
-            "local": local.map(|t| serde_json::json!({
-                "tracked": true, "mode": t.mode,
-                "confirmations": t.confirmations, "block_height": t.block_height,
-            })).unwrap_or(serde_json::json!({"tracked": false})),
+            "local": local_json,
             "honesty": HONESTY,
         }),
     ))
@@ -3759,7 +3808,13 @@ pub async fn verify(Json(req): Json<VerifyReq>) -> Result<Response, ApiError> {
 // Benchmark: real local timings (JSON + CSV)
 // ---------------------------------------------------------------------------
 
-pub async fn benchmark() -> Result<Response, ApiError> {
+pub async fn benchmark(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if !public_endpoints(&state) {
+        AuthSession::require(&state, &headers)?;
+    }
     let samples = tokio::task::spawn_blocking(crate::benchmark::run_benchmark)
         .await
         .map_err(|e| ApiError::internal(&format!("benchmark task: {e}")))?;
@@ -3769,7 +3824,13 @@ pub async fn benchmark() -> Result<Response, ApiError> {
     ))
 }
 
-pub async fn benchmark_csv() -> Result<Response, ApiError> {
+pub async fn benchmark_csv(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if !public_endpoints(&state) {
+        AuthSession::require(&state, &headers)?;
+    }
     let samples = tokio::task::spawn_blocking(crate::benchmark::run_benchmark)
         .await
         .map_err(|e| ApiError::internal(&format!("benchmark task: {e}")))?;

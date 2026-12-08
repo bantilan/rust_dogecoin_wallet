@@ -35,9 +35,12 @@
     <div id="dash-msg" class="msg"></div>
     <div id="loginpanel" class="card">
       <h3>Log in</h3>
-      <label>Wallet <select id="login-wallet"></select></label>
+      <div id="loginform">
+      <label>Wallet <select id="login-wallet"></select><input id="login-wallet-text" size="14" placeholder="wallet name" style="display:none"></label>
       <label>Password <input id="login-password" type="password" autocomplete="current-password"></label>
-      <div class="row"><button id="login-btn" class="primary">Log in</button>
+      <div class="row"><button id="login-btn" class="primary">Log in</button></div>
+      </div>
+      <div id="createform" class="row">
       <span class="hint">or create:</span>
       <input id="create-name" placeholder="new wallet name" size="14">
       <input id="create-password" type="password" placeholder="password" size="14" autocomplete="new-password">
