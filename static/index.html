@@ -41,10 +41,15 @@
       <span class="hint">or create:</span>
       <input id="create-name" placeholder="new wallet name" size="14">
       <input id="create-password" type="password" placeholder="password" size="14" autocomplete="new-password">
+      <select id="create-derivation" title="Address derivation (fixed at creation)">
+        <option value="legacy">legacy derivation</option>
+        <option value="bip44">BIP44 HD</option>
+      </select>
       <button id="create-btn">Create wallet</button></div>
       <div id="login-msg" class="msg"></div>
     </div>
     <div id="dashcards" class="cards"></div>
+    <div id="dashexposure" class="card"><h3>Quantum exposure (key visibility)</h3><div id="exposure-view"><p class="hint">Log in to see exposure.</p></div></div>
     <div id="dashalgos" class="card"><h3>Algorithms</h3><div id="algos-table"></div></div>
   </section>
 
@@ -58,7 +63,7 @@
         <label>Fee (koinu, ≥100000) <input id="send-fee" inputmode="numeric" placeholder="100000">
           <button id="send-fee-rec" type="button">Use recommended</button>
           <span id="send-fee-hint" class="hint"></span></label>
-        <label>Change address <input id="send-change" size="40" placeholder="required when inputs exceed amount+fee"></label>
+        <label>Change address (optional advanced override — blank = fresh auto-generated change) <input id="send-change" size="40" placeholder="blank for automatic"></label>
         <label>PQ algorithm
           <select id="send-algo">
             <option value="standard">standard (ECDSA only)</option>
@@ -120,7 +125,13 @@
     <div class="row">
       <button id="recv-reload">Reload addresses</button>
       <label>from <input id="recv-from" value="0" size="4" inputmode="numeric"></label>
+      <label>purpose
+        <select id="recv-purpose">
+          <option value="receive">receive</option>
+          <option value="change">change</option>
+        </select></label>
     </div>
+    <p class="hint">Exposure: <span class="ok">hidden</span> = no known public-key disclosure, <span class="bad">exposed</span> = pubkey revealed by a spend, gray = unknown. Visibility only — not consensus security.</p>
     <div class="row">
       <label>QR format
         <select id="qr-format">
@@ -297,6 +308,8 @@
         <label>TX_C min (koinu) <input id="set-txc" inputmode="numeric"></label>
         <label>TX_R per-KB (koinu) <input id="set-txr" inputmode="numeric"></label>
         <label>Carrier output (koinu) <input id="set-carrier" inputmode="numeric"></label>
+        <label class="confirm"><input id="set-autochange" type="checkbox" checked> Automatic fresh change addresses (recommended)</label>
+        <label>Dust threshold (koinu; small change joins the fee) <input id="set-dust" inputmode="numeric"></label>
         <label>Default PQ algorithm
           <select id="set-algo">
             <option value="falcon512">falcon512</option>

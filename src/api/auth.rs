@@ -73,6 +73,8 @@ pub struct Session {
     pub wallet: String,
     /// Unlocked seed. Server memory only — never serialized or logged.
     pub seed: SecretBytes,
+    /// Wallet's derivation scheme (fixed at creation; drives address math).
+    pub derivation: crate::wallet::hd::Derivation,
     pub pq_keys: HashMap<String, StoredPqKey>,
     pub created_at: i64,
 }
@@ -106,12 +108,18 @@ impl SessionStore {
         Self::default()
     }
 
-    pub fn create(&self, wallet: &str, seed: SecretBytes) -> Session {
+    pub fn create(
+        &self,
+        wallet: &str,
+        seed: SecretBytes,
+        derivation: crate::wallet::hd::Derivation,
+    ) -> Session {
         let session = Session {
             id: random_token_hex(),
             csrf: random_token_hex(),
             wallet: wallet.to_string(),
             seed,
+            derivation,
             pq_keys: HashMap::new(),
             created_at: now_unix(),
         };
@@ -279,7 +287,11 @@ mod tests {
     #[test]
     fn session_lifecycle_and_expiry() {
         let store = SessionStore::new();
-        let s = store.create("w", SecretBytes::new(vec![1; 32]));
+        let s = store.create(
+            "w",
+            SecretBytes::new(vec![1; 32]),
+            crate::wallet::hd::Derivation::Legacy,
+        );
         assert!(store.get(&s.id).is_some());
         assert_ne!(s.id, s.csrf);
         store.destroy(&s.id);
@@ -289,7 +301,11 @@ mod tests {
     #[test]
     fn expired_session_rejected() {
         let store = SessionStore::new();
-        let mut s = store.create("w", SecretBytes::new(vec![1; 32]));
+        let mut s = store.create(
+            "w",
+            SecretBytes::new(vec![1; 32]),
+            crate::wallet::hd::Derivation::Legacy,
+        );
         s.created_at -= SESSION_TTL_SECS + 1;
         store
             .inner
@@ -315,7 +331,11 @@ mod tests {
     #[test]
     fn pq_key_roundtrip_and_fingerprint_stable() {
         let store = SessionStore::new();
-        let s = store.create("w", SecretBytes::new(vec![1; 32]));
+        let s = store.create(
+            "w",
+            SecretBytes::new(vec![1; 32]),
+            crate::wallet::hd::Derivation::Legacy,
+        );
         let k = store
             .insert_pq_key(
                 &s.id,

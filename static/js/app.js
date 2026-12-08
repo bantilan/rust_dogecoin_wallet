@@ -159,9 +159,10 @@ $("create-btn").addEventListener("click", async function () {
     var d = await api("POST", "/api/wallet/create", {
       name: $("create-name").value.trim(),
       password: $("create-password").value,
+      derivation: $("create-derivation").value,
     });
     $("create-password").value = "";
-    setMsg("login-msg", "Created wallet '" + esc(d.name) + "', address0 " + esc(d.address0) + ". Now log in.", "ok");
+    setMsg("login-msg", "Created wallet '" + esc(d.name) + "' (" + esc(d.derivation) + "), address0 " + esc(d.address0) + ". Now log in.", "ok");
     await refreshWalletList();
     $("login-wallet").value = d.name;
   } catch (e) {
@@ -191,12 +192,29 @@ async function loadDashboard() {
       esc(d.utxo_count) + "</dd><dt>txs</dt><dd>" + esc(d.tx_count) + "</dd></div></div>" +
       "<div class='card'><h3>Recent txs</h3>" + recent + "</div>";
     $("dash-updated").textContent = "Updated " + new Date().toLocaleTimeString();
+    loadExposure();
   } catch (e) {
     cards.innerHTML = "<div class='card bad'>Dashboard failed: " + esc(e.message) + "</div>";
   }
 }
 
 $("dash-refresh").addEventListener("click", loadDashboard);
+
+async function loadExposure() {
+  try {
+    var x = await api("GET", "/api/exposure/summary");
+    $("exposure-view").innerHTML = "<div class='kv'>" +
+      "<dt>total</dt><dd>" + esc(x.total_balance_koinu) + " koinu</dd>" +
+      "<dt><span class='ok'>hidden</span></dt><dd>" + esc(x.hidden_balance_koinu) + " koinu (" + esc(x.hidden_addresses) + " addrs)</dd>" +
+      "<dt><span class='bad'>exposed</span></dt><dd>" + esc(x.exposed_balance_koinu) + " koinu (" + esc(x.exposed_pct) + "% of balance, " + esc(x.exposed_addresses) + " addrs)</dd>" +
+      "<dt><span class='gray'>unknown</span></dt><dd>" + esc(x.unknown_balance_koinu) + " koinu (" + esc(x.unknown_addresses) + " addrs)</dd>" +
+      "<dt>fresh / change</dt><dd>" + esc(x.fresh_addresses) + " / " + esc(x.change_addresses) + "</dd>" +
+      "<dt>PQ-verified pairs</dt><dd>" + esc(x.pq_verified_pairs) + "</dd></div>" +
+      "<p class='hint'>" + esc(x.note) + "</p>";
+  } catch (e) {
+    $("exposure-view").innerHTML = "<span class='bad'>" + esc(e.message) + "</span>";
+  }
+}
 
 $("dash-syncall").addEventListener("click", async function () {
   setMsg("dash-msg", "Syncing receive addresses via Electrum…");
@@ -346,7 +364,11 @@ $("send-preview-btn").addEventListener("click", async function () {
       "<b>mode</b> " + esc(d.mode) + " (available: " + esc(d.available) + ")<br>" +
       "<b>inputs</b> total " + esc(d.selection.total_koinu) + " koinu<br>" + ins +
       "<b>to</b> " + esc(d.to) + " = " + esc(d.amount_koinu) + " koinu<br>" +
-      "<b>change</b> " + esc(d.change_koinu) + " koinu, <b>fee</b> " + esc(d.fee_koinu) + " koinu<br>" +
+      "<b>change</b> " + esc(d.change_koinu) + " koinu" +
+      (d.change_address ? " → <span class='mono'>" + esc(d.change_address) + "</span>" +
+        (d.change_auto ? " (fresh auto)" : " (manual)") : " (none)") +
+      ", <b>fee</b> " + esc(d.fee_koinu) + " koinu" +
+      (d.dust_to_fee_koinu ? " + dust " + esc(d.dust_to_fee_koinu) + " = " + esc(d.effective_fee_koinu) : "") + "<br>" +
       "<b>carrier reserve (max)</b> " + esc(d.carrier_reserve_max_koinu) + " koinu<br>" +
       "<b>parts</b> " + esc(e.parts_min) + "–" + esc(e.parts_max) +
       ", <b>TX_R fee est</b> " + esc(e.tx_r_fee_min_koinu) + "–" + esc(e.tx_r_fee_max_koinu) + " koinu<br>" +
@@ -375,6 +397,18 @@ $("send-build-btn").addEventListener("click", async function () {
     if (d.reveal) {
       html += "<br><b>TX_R</b> <span class='mono'>" + esc(d.reveal.txr_txid) + "</span>" +
         " (fee " + esc(d.reveal.fee_koinu) + " koinu, " + esc(d.reveal.size_bytes) + " bytes)";
+    }
+    if (d.change_address) {
+      html += "<br><b>change</b> <span class='mono'>" + esc(d.change_address) + "</span>" +
+        (d.change_auto ? " (fresh auto, reserved)" : " (manual override)") +
+        (d.reveal ? " — TX_R refunds return here" : "");
+    }
+    if (d.dust_to_fee_koinu) {
+      html += "<br><b>dust</b> " + esc(d.dust_to_fee_koinu) + " koinu added to fee (effective " +
+        esc(d.effective_fee_koinu) + ")";
+    }
+    if ((d.warnings || []).length) {
+      html += "<br><b>warnings</b>: " + esc(d.warnings.join(" | "));
     }
     if (d.commitment_hex) {
       html += "<br><b>commitment</b> <span class='mono'>" + esc(d.commitment_hex) + "</span>" +
@@ -646,13 +680,24 @@ async function loadReceive() {
   }
   try {
     var from = Number($("recv-from").value) || 0;
-    var d = await api("GET", "/api/wallet/addresses?from=" + from + "&limit=5");
+    var purpose = $("recv-purpose").value || "receive";
+    var d = await api("GET", "/api/wallet/addresses?from=" + from + "&limit=5&purpose=" + purpose);
+    if (!(d.addresses || []).length && purpose === "change") {
+      $("recv-list").innerHTML = "<p class='hint'>No change addresses allocated yet — they appear here as sends reserve them.</p>";
+      return;
+    }
     $("recv-list").innerHTML = (d.addresses || []).map(function (a) {
       var urls = qrUrls(a.address);
+      var expCls = a.exposure === "exposed" ? "bad" : (a.exposure === "hidden" ? "ok" : "gray");
+      var created = a.created_at ? new Date(a.created_at * 1000).toLocaleString() : "pre-tracking";
       return "<div class='card recv-item'><img class='qr-img' src='" + urls.svg + "' alt='QR'>" +
-        "<div><div class='kv'><dt>index</dt><dd>" + esc(a.index) + "</dd>" +
+        "<div><div class='kv'><dt>index</dt><dd>" + esc(a.index) + " (" + esc(a.purpose) + ")</dd>" +
         "<dt>address</dt><dd>" + esc(a.address) + "</dd>" +
-        "<dt>pubkey</dt><dd>" + esc(a.pubkey_compressed) + "</dd></div>" +
+        "<dt>pubkey</dt><dd>" + esc(a.pubkey_compressed) + "</dd>" +
+        "<dt>balance</dt><dd>" + esc(a.balance_koinu) + " koinu (" + esc(a.utxo_count) + " UTXOs)</dd>" +
+        "<dt>exposure</dt><dd><span class='" + expCls + "'>" + esc(a.exposure) + "</span>" +
+        (a.used ? " · used" : " · unused") + "</dd>" +
+        "<dt>created</dt><dd>" + esc(created) + "</dd></div>" +
         "<button data-addr='" + esc(a.address) + "' class='copy-btn'>Copy address</button>" +
         " <a class='qr-dl' href='" + urls.png + "' download='dogecoin-" +
         esc(a.address.slice(0, 8)) + ".png'>PNG</a></div></div>";
@@ -677,6 +722,7 @@ async function loadReceive() {
 }
 
 $("recv-reload").addEventListener("click", loadReceive);
+$("recv-purpose").addEventListener("change", loadReceive);
 
 $("qr-format").addEventListener("change", function () {
   S.qrFormat = $("qr-format").value;
@@ -900,6 +946,8 @@ async function loadSettings() {
       ["TX_C min", d.fees.tx_c_min_koinu + " koinu"],
       ["TX_R per-KB", d.fees.tx_r_per_kb_koinu + " koinu"],
       ["carrier output", d.fees.carrier_output_koinu + " koinu"],
+      ["dust threshold", d.fees.dust_threshold_koinu + " koinu"],
+      ["automatic change", d.auto_change],
       ["argon2", d.argon2.m_cost_kib + " KiB / t" + d.argon2.t_cost + " / p" + d.argon2.p_cost],
       ["broadcast confirm", d.require_broadcast_confirm],
       ["mainnet broadcast", d.allow_mainnet_broadcast],
@@ -921,6 +969,8 @@ async function loadSettings() {
     $("set-txc").value = d.fees.tx_c_min_koinu;
     $("set-txr").value = d.fees.tx_r_per_kb_koinu;
     $("set-carrier").value = d.fees.carrier_output_koinu;
+    $("set-dust").value = d.fees.dust_threshold_koinu;
+    $("set-autochange").checked = !!d.auto_change;
     $("set-algo").value = d.default_algorithm;
   } catch (e) {
     $("settings-view").innerHTML = "<span class='bad'>" + esc(e.message) + "</span>";
@@ -1083,6 +1133,8 @@ $("set-save").addEventListener("click", async function () {
       tx_c_min_koinu: Number($("set-txc").value),
       tx_r_per_kb_koinu: Number($("set-txr").value),
       carrier_output_koinu: Number($("set-carrier").value),
+      dust_threshold_koinu: Number($("set-dust").value),
+      auto_change: $("set-autochange").checked,
       default_algorithm: $("set-algo").value,
     });
     setMsg("set-msg", "Saved to " + esc(d.saved_to) + ".", "ok");

@@ -22,6 +22,12 @@ db_path = "wallet.db"
 tx_c_min_koinu = 100000
 tx_r_per_kb_koinu = 100000
 carrier_output_koinu = 100000000
+# Fresh change address per transaction (default true). When false, sends
+# with change require an explicit manual change address.
+auto_change = true
+# Wallet-side dust policy: change below this joins the fee (disclosed).
+# Local default, not a consensus rule.
+dust_threshold_koinu = 1000000
 
 [security]
 # Argon2id parameters for passphrase -> KEK derivation (Stage 2+).

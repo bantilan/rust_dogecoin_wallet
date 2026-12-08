@@ -21,7 +21,8 @@ commit/reveal design.
 
 See [docs/MODES.md](docs/MODES.md) for the mode matrix and the honest gap list,
 and [docs/PQ_RECOVERY.md](docs/PQ_RECOVERY.md) for the commit/reveal lifecycle,
-pair recovery, and test instructions.
+pair recovery, and test instructions. Change/exposure protection is covered
+in [docs/MODES.md](docs/MODES.md) and the [implementation report](docs/CHANGE_PROTECTION.md).
 
 ## Requirements
 

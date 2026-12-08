@@ -28,6 +28,33 @@ sigs (~652–690 B) stay in 1 part, and chunking is computed dynamically, so a
 2-part Falcon reveal would still verify — it just differs from upstream's
 assumed 1-part shape.
 
+## Automatic change + exposure protection
+
+Sends return change to a fresh auto-generated address by default
+(`auto_change`, disable only deliberately). Change indices are reserved
+atomically per wallet (concurrent builds never share one); previews peek,
+builds reserve + persist before signing. Manual change override is
+allowed with warnings for foreign or previously exposed targets. Dust
+change (below `dust_threshold_koinu`, default 1M) joins the fee with
+disclosure; exact-amount spends create no change output. TX_R refunds
+return to the same change address; retries rebroadcast stored bytes and
+never reallocate. Sweeps have no change output by design.
+
+Address purposes: `receive` (derived ranges) and `change` (allocated
+rows). Exposure states: `hidden` (no known disclosure), `exposed`
+(pubkey revealed by an observed signed spend — sticky, never auto-cleared),
+`unknown` (insufficient data). Broadcasts mark spent funders exposed;
+`/api/exposure/rescan` (Electrum) proves or clears the rest from history
+including mempool; incomplete data stays unknown, never hidden. Exposure
+is key visibility only — not consensus security. Coin selection spends
+exposed UTXOs first. See `/api/exposure/summary` and the dashboard panel.
+
+Derivation versions: `legacy` (original chain, byte-pinned) and `bip44`
+(`m/44'/coin'/0'/chain/index`, coin 3/1, BIP32 vectors 1–3 enforced).
+The version is fixed at wallet creation; old wallets are unaffected.
+Backups are v2 envelopes (wallets + addresses + pairs; v1 imports still
+accepted), restoring counters so change indices are never reused.
+
 ## Verification statuses (8)
 
 `unknown`, `commitment-missing`, `commitment-match`, `commitment-mismatch`,

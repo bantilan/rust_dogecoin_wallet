@@ -81,6 +81,9 @@ enum WalletOp {
         /// File holding the password (else env DOGECOIN_PQ_WALLET_PASSWORD).
         #[arg(long)]
         password_file: Option<String>,
+        /// Address derivation: legacy (default) | bip44. Fixed at creation.
+        #[arg(long, default_value = "legacy")]
+        derivation: String,
     },
     /// Show tracked balance in koinu (local db view; SPV scan fills it).
     Balance {
@@ -208,12 +211,16 @@ fn main() -> Result<()> {
             WalletOp::Create {
                 name,
                 password_file,
+                derivation,
             } => {
                 let password =
                     read_password(password_file.as_deref(), "DOGECOIN_PQ_WALLET_PASSWORD")?;
                 let kdf = kdf_from_config(&cfg)?;
-                let (w, seed) = wallet::Wallet::create(&name, network, &password, kdf)
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                let deriv = wallet::hd::Derivation::parse(&derivation)
+                    .ok_or_else(|| anyhow::anyhow!("derivation must be legacy|bip44"))?;
+                let (w, seed) =
+                    wallet::Wallet::create_with_derivation(&name, network, &password, kdf, deriv)
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 let db = storage::Storage::open(&cfg.wallet.db_path)
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 db.save_wallet(&w)
@@ -223,10 +230,12 @@ fn main() -> Result<()> {
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 db.record_address(
                     &name,
+                    rust_dogecoin_wallet::wallet::hd::AddressPurpose::Receive,
                     0,
                     &addr.address,
                     &addr.pubkey_compressed,
                     &addr.script_pubkey,
+                    rust_dogecoin_wallet::storage::now_unix(),
                 )
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 println!("network: {network:?} (testnet default)");
@@ -262,23 +271,35 @@ fn main() -> Result<()> {
                         .load_wallet(&name)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?
                         .expect("listed wallet exists");
+                    let next_change = db.peek_change_index(&w.name).ok();
                     wallets.push(storage::backup::BackupWallet {
-                        name: w.name,
+                        name: w.name.clone(),
                         network: format!("{network:?}").to_lowercase(),
                         salt_hex: hex::encode(w.salt),
                         m_cost_kib: w.kdf.m_cost_kib,
                         t_cost: w.kdf.t_cost,
                         p_cost: w.kdf.p_cost,
                         sealed_seed_hex: hex::encode(&w.sealed_seed),
+                        derivation: Some(w.derivation.name().to_string()),
+                        next_change_idx: next_change,
                     });
                 }
                 let kdf = kdf_from_config(&cfg)?;
-                let json = storage::backup::export_backup(&password, kdf, &wallets)
+                let addresses = db
+                    .list_addresses(None, None)
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                let pairs = db
+                    .list_pairs(10000)
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                let json =
+                    storage::backup::export_backup(&password, kdf, &wallets, &addresses, &pairs)
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 std::fs::write(&out, &json).with_context(|| format!("writing {out}"))?;
                 println!(
-                    "exported {} wallet(s) to {out} (encrypted envelope)",
-                    wallets.len()
+                    "exported {} wallet(s), {} address(es), {} pair(s) to {out} (encrypted envelope)",
+                    wallets.len(),
+                    addresses.len(),
+                    pairs.len()
                 );
             }
             WalletOp::Import {
@@ -289,12 +310,12 @@ fn main() -> Result<()> {
                     read_password(password_file.as_deref(), "DOGECOIN_PQ_BACKUP_PASSWORD")?;
                 let json =
                     std::fs::read_to_string(&input).with_context(|| format!("reading {input}"))?;
-                let wallets = storage::backup::import_backup(&password, &json)
+                let restored = storage::backup::import_backup(&password, &json)
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 let db = storage::Storage::open(&cfg.wallet.db_path)
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 let mut imported = 0;
-                for b in &wallets {
+                for b in &restored.wallets {
                     let salt: [u8; 16] = hex::decode(&b.salt_hex)
                         .ok()
                         .and_then(|v| v.try_into().ok())
@@ -308,6 +329,10 @@ fn main() -> Result<()> {
                         kdf: wallet::KdfParams::new(b.m_cost_kib, b.t_cost, b.p_cost)
                             .map_err(|e| anyhow::anyhow!(e.to_string()))?,
                         sealed_seed,
+                        derivation: wallet::hd::Derivation::parse(
+                            b.derivation.as_deref().unwrap_or("legacy"),
+                        )
+                        .unwrap_or(wallet::hd::Derivation::Legacy),
                     };
                     match db.save_wallet(&w) {
                         Ok(()) => imported += 1,
@@ -316,10 +341,45 @@ fn main() -> Result<()> {
                         }
                         Err(e) => return Err(anyhow::anyhow!(e.to_string())),
                     }
+                    if let Some(next) = b.next_change_idx {
+                        let _ = db.ensure_change_index(&b.name, next);
+                    }
+                }
+                let mut addrs = 0u32;
+                for a in &restored.addresses {
+                    let Some(purpose) = wallet::hd::AddressPurpose::parse(&a.purpose) else {
+                        continue;
+                    };
+                    if db
+                        .record_address(
+                            &a.wallet,
+                            purpose,
+                            a.idx,
+                            &a.address,
+                            &a.pubkey,
+                            &a.spk,
+                            a.created_at,
+                        )
+                        .is_ok()
+                    {
+                        addrs += 1;
+                        if a.exposure == storage::Exposure::Exposed {
+                            let _ = db.mark_exposed(&a.wallet, &a.purpose, a.idx);
+                        }
+                    }
+                    if a.purpose == "change" {
+                        let _ = db.ensure_change_index(&a.wallet, a.idx.saturating_add(1));
+                    }
+                }
+                let mut pairs = 0u32;
+                for pair in &restored.pairs {
+                    if db.save_pair(pair).is_ok() {
+                        pairs += 1;
+                    }
                 }
                 println!(
-                    "imported {imported}/{} wallet(s) into {}",
-                    wallets.len(),
+                    "imported {imported}/{} wallet(s), {addrs} address(es), {pairs} pair(s) into {}",
+                    restored.wallets.len(),
                     cfg.wallet.db_path
                 );
             }

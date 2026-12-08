@@ -34,7 +34,7 @@ use crate::storage::{PqPair, Storage, StoredTx, StoredUtxo};
 use crate::transaction::fees::{check_carrier_output, check_tx_c_fee, required_tx_r_fee};
 use crate::transaction::pair::{PqState, PENDING_STATES};
 use crate::transaction::sighash::{sighash32, SIGHASH_ALL};
-use crate::transaction::utxo::{select_utxos, Selection, Utxo};
+use crate::transaction::utxo::{Selection, Utxo};
 use crate::transaction::{parse_legacy, TxError, TxMode, TxOut, TxTemplate};
 use crate::verification::{verify_commitment_only, verify_full_reveal, VerificationStatus};
 use crate::wallet::{self, KdfParams, Wallet};
@@ -63,16 +63,42 @@ fn rpc_password() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Scan derivation indices for the one whose P2PKH script matches `spk`.
-fn find_owned_index(
+/// Owned-key location: derivation branch + index.
+#[derive(Debug, Clone, Copy)]
+struct OwnedKey {
+    purpose: crate::wallet::hd::AddressPurpose,
+    index: u32,
+}
+
+/// Resolve the `(purpose, index)` whose script matches `spk`: tracked
+/// addresses first (covers change indices beyond any scan window), then a
+/// bounded scan of receive/change branches 0..64 for unrecorded legacy
+/// keys. Version-aware: uses the wallet's derivation scheme.
+fn find_owned_key(
+    db: &Storage,
+    wallet_name: &str,
     seed: &crate::crypto::SecretBytes,
     network: crate::config::Network,
+    derivation: crate::wallet::hd::Derivation,
     spk: &[u8],
-) -> Option<u32> {
-    for index in 0..64u32 {
-        if let Ok(addr) = Wallet::address_at(seed, network, index) {
-            if addr.script_pubkey == spk {
-                return Some(index);
+) -> Option<OwnedKey> {
+    use crate::wallet::hd::AddressPurpose;
+    if let Ok(Some(row)) = db.find_address_by_spk(wallet_name, spk) {
+        if let Some(purpose) = AddressPurpose::parse(&row.purpose) {
+            if !matches!(purpose, AddressPurpose::Imported) {
+                return Some(OwnedKey {
+                    purpose,
+                    index: row.idx,
+                });
+            }
+        }
+    }
+    for purpose in [AddressPurpose::Receive, AddressPurpose::Change] {
+        for index in 0..64u32 {
+            if let Ok(addr) = Wallet::address_at_full(seed, network, derivation, purpose, index) {
+                if addr.script_pubkey == spk {
+                    return Some(OwnedKey { purpose, index });
+                }
             }
         }
     }
@@ -322,10 +348,11 @@ pub async fn login(
         }
     };
     state.sessions.record_login_success(&req.wallet);
-    let session = state.sessions.create(&req.wallet, seed);
+    let session = state.sessions.create(&req.wallet, seed, record.derivation);
     let body = serde_json::json!({
         "ok": true,
         "wallet": session.wallet,
+        "derivation": record.derivation.name(),
         "csrf_token": session.csrf,
     });
     let mut resp = api_json(StatusCode::OK, &body);
@@ -385,6 +412,8 @@ pub async fn auth_status(
 pub struct WalletCreateReq {
     pub name: String,
     pub password: String,
+    /// "legacy" (default) | "bip44". Fixed at creation, never reinterpreted.
+    pub derivation: Option<String>,
 }
 
 pub async fn wallet_create(
@@ -405,19 +434,38 @@ pub async fn wallet_create(
         ));
     }
     let kdf = kdf_from_state(&state)?;
-    let (record, seed) = Wallet::create(&req.name, state.network, req.password.as_bytes(), kdf)
-        .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+    let derivation = match req.derivation.as_deref() {
+        None => crate::wallet::hd::Derivation::Legacy,
+        Some(s) => crate::wallet::hd::Derivation::parse(s)
+            .ok_or_else(|| ApiError::bad_request("derivation must be legacy|bip44"))?,
+    };
+    let (record, seed) = Wallet::create_with_derivation(
+        &req.name,
+        state.network,
+        req.password.as_bytes(),
+        kdf,
+        derivation,
+    )
+    .map_err(|e| ApiError::bad_request(&e.to_string()))?;
     let db = open_db(&state)?;
     db.save_wallet(&record)
         .map_err(|e| ApiError::bad_request(&e.to_string()))?;
-    let addr = Wallet::address_at(&seed, state.network, 0)
-        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    let addr = Wallet::address_at_full(
+        &seed,
+        state.network,
+        derivation,
+        crate::wallet::hd::AddressPurpose::Receive,
+        0,
+    )
+    .map_err(|e| ApiError::internal(&e.to_string()))?;
     db.record_address(
         &req.name,
+        crate::wallet::hd::AddressPurpose::Receive,
         0,
         &addr.address,
         &addr.pubkey_compressed,
         &addr.script_pubkey,
+        crate::api::auth::now_unix(),
     )
     .map_err(|e| ApiError::internal(&e.to_string()))?;
     Ok(api_json(
@@ -425,6 +473,7 @@ pub async fn wallet_create(
         &serde_json::json!({
             "name": req.name,
             "network": format!("{:?}", state.network).to_lowercase(),
+            "derivation": derivation.name(),
             "address0": addr.address,
             "note": "seed is Argon2id+AEAD sealed at rest; log in to use this wallet",
         }),
@@ -475,6 +524,14 @@ pub async fn wallet_balance(
 pub struct AddressesQuery {
     pub from: Option<u32>,
     pub limit: Option<u32>,
+    /// "receive" (default, derived range) | "change" (tracked rows) | "all".
+    pub purpose: Option<String>,
+    /// Filter: hidden | exposed | unknown.
+    pub exposure: Option<String>,
+    /// Filter: only funded (true) or only empty (false).
+    pub funded: Option<bool>,
+    /// Filter: only unused (no tracked UTXOs and never exposed).
+    pub unused: Option<bool>,
 }
 
 pub async fn wallet_addresses(
@@ -482,32 +539,174 @@ pub async fn wallet_addresses(
     headers: HeaderMap,
     Query(q): Query<AddressesQuery>,
 ) -> Result<Response, ApiError> {
+    use crate::wallet::hd::AddressPurpose;
     let session = AuthSession::require(&state, &headers)?.0;
+    let session = state
+        .sessions
+        .get(&session.id)
+        .ok_or_else(|| ApiError::unauthorized("session expired; log in again"))?;
     let from = q.from.unwrap_or(0);
-    let limit = q.limit.unwrap_or(5).min(20);
+    let limit = q.limit.unwrap_or(5).min(100);
+    let purpose = match q.purpose.as_deref() {
+        None | Some("receive") => AddressPurpose::Receive,
+        Some("change") => AddressPurpose::Change,
+        Some("all") => return addresses_all(&state, &session, &q),
+        _ => return Err(ApiError::bad_request("purpose must be receive|change|all")),
+    };
     let db = open_db(&state)?;
+    // Locally tracked balances per address (offline; chain truth via sync).
+    let mut balances: std::collections::HashMap<String, (i64, usize)> =
+        std::collections::HashMap::new();
+    for u in db
+        .list_utxos(None)
+        .map_err(|e| ApiError::internal(&e.to_string()))?
+    {
+        let e = balances.entry(u.address.clone()).or_insert((0, 0));
+        e.0 = e.0.saturating_add(u.value_koinu);
+        e.1 += 1;
+    }
     let mut out = Vec::new();
-    for index in from..from.saturating_add(limit) {
-        let addr = Wallet::address_at(&session.seed, state.network, index)
-            .map_err(|e| ApiError::internal(&e.to_string()))?;
-        // Best-effort tracking record (public data only).
+    // Receive: derived range (recorded as a side effect). Change: tracked
+    // rows only (allocated truth; gaps from abandoned builds stay hidden).
+    let indices: Vec<u32> = match purpose {
+        AddressPurpose::Receive => (from..from.saturating_add(limit)).collect(),
+        _ => db
+            .list_addresses(Some(&session.wallet), Some(purpose.name()))
+            .map_err(|e| ApiError::internal(&e.to_string()))?
+            .iter()
+            .skip(from as usize)
+            .take(limit as usize)
+            .map(|a| a.idx)
+            .collect(),
+    };
+    for index in indices {
+        let addr = Wallet::address_at_full(
+            &session.seed,
+            state.network,
+            session.derivation,
+            purpose,
+            index,
+        )
+        .map_err(|e| ApiError::internal(&e.to_string()))?;
+        // Best-effort tracking record (public data only; first write wins).
         let _ = db.record_address(
             &session.wallet,
+            purpose,
             index,
             &addr.address,
             &addr.pubkey_compressed,
             &addr.script_pubkey,
+            crate::api::auth::now_unix(),
         );
+        let tracked = db
+            .find_address_by_string(&session.wallet, &addr.address)
+            .map_err(|e| ApiError::internal(&e.to_string()))?;
+        let (balance, utxos) = balances.get(&addr.address).copied().unwrap_or((0, 0));
+        let exposure = tracked
+            .as_ref()
+            .map(|t| t.exposure.name())
+            .unwrap_or("unknown");
+        let used = utxos > 0 || exposure == "exposed";
+        // Server-side filters.
+        if let Some(want) = q.exposure.as_deref() {
+            if exposure != want {
+                continue;
+            }
+        }
+        if let Some(want) = q.funded {
+            if (balance > 0) != want {
+                continue;
+            }
+        }
+        if q.unused == Some(true) && used {
+            continue;
+        }
         out.push(serde_json::json!({
             "index": addr.index,
+            "purpose": purpose.name(),
+            "derivation": session.derivation.name(),
             "address": addr.address,
             "pubkey_compressed": hex::encode(&addr.pubkey_compressed),
             "script_pubkey": hex::encode(&addr.script_pubkey),
+            "balance_koinu": balance,
+            "utxo_count": utxos,
+            "used": used,
+            "exposure": exposure,
+            "confirmed_koinu": tracked.as_ref().map(|t| t.confirmed_koinu),
+            "unconfirmed_koinu": tracked.as_ref().map(|t| t.unconfirmed_koinu),
+            "tx_count": tracked.as_ref().and_then(|t| t.tx_count),
+            "synced_at": tracked.as_ref().map(|t| t.synced_at),
+            "created_at": tracked.map(|t| t.created_at),
         }));
     }
     Ok(api_json(
         StatusCode::OK,
-        &serde_json::json!({"addresses": out}),
+        &serde_json::json!({"addresses": out, "derivation": session.derivation.name()}),
+    ))
+}
+
+/// purpose=all: every tracked address of the wallet (both branches).
+fn addresses_all(
+    state: &ApiState,
+    session: &crate::api::auth::Session,
+    q: &AddressesQuery,
+) -> Result<Response, ApiError> {
+    let db = open_db(state)?;
+    let mut rows = db
+        .list_addresses(Some(&session.wallet), None)
+        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    rows.sort_by_key(|a| (a.purpose.clone(), a.idx));
+    let from = q.from.unwrap_or(0) as usize;
+    let limit = q.limit.unwrap_or(50).min(200) as usize;
+    let mut balances: std::collections::HashMap<String, (i64, usize)> =
+        std::collections::HashMap::new();
+    for u in db
+        .list_utxos(None)
+        .map_err(|e| ApiError::internal(&e.to_string()))?
+    {
+        let e = balances.entry(u.address.clone()).or_insert((0, 0));
+        e.0 = e.0.saturating_add(u.value_koinu);
+        e.1 += 1;
+    }
+    let mut out = Vec::new();
+    for row in rows.into_iter().skip(from).take(limit) {
+        let (balance, utxos) = balances.get(&row.address).copied().unwrap_or((0, 0));
+        let exposure = row.exposure.name();
+        let used = utxos > 0 || exposure == "exposed";
+        if let Some(want) = q.exposure.as_deref() {
+            if exposure != want {
+                continue;
+            }
+        }
+        if let Some(want) = q.funded {
+            if (balance > 0) != want {
+                continue;
+            }
+        }
+        if q.unused == Some(true) && used {
+            continue;
+        }
+        out.push(serde_json::json!({
+            "index": row.idx,
+            "purpose": row.purpose,
+            "derivation": session.derivation.name(),
+            "address": row.address,
+            "pubkey_compressed": hex::encode(&row.pubkey),
+            "script_pubkey": hex::encode(&row.spk),
+            "balance_koinu": balance,
+            "utxo_count": utxos,
+            "used": used,
+            "exposure": exposure,
+            "confirmed_koinu": row.confirmed_koinu,
+            "unconfirmed_koinu": row.unconfirmed_koinu,
+            "tx_count": row.tx_count,
+            "synced_at": row.synced_at,
+            "created_at": row.created_at,
+        }));
+    }
+    Ok(api_json(
+        StatusCode::OK,
+        &serde_json::json!({"addresses": out, "derivation": session.derivation.name()}),
     ))
 }
 
@@ -631,10 +830,131 @@ struct FundedBase {
     selection: Selection,
     change_value: i64,
     change_spk: Option<Vec<u8>>,
+    change_address: Option<String>,
+    change_auto: bool,
+    change_index: Option<u32>,
+    /// Dust change folded into the fee (always disclosed, never silent).
+    dust_to_fee_koinu: i64,
     fee_koinu: i64,
+    warnings: Vec<String>,
 }
 
-/// Select UTXOs and build the unsigned TX_BASE template.
+/// Resolved change destination.
+struct ResolvedChange {
+    address: String,
+    spk: Vec<u8>,
+    auto: bool,
+    index: Option<u32>,
+    warnings: Vec<String>,
+}
+
+/// Resolve the change destination: manual override (validated + warned) or
+/// a fresh auto-generated change address. `reserve` selects build behavior
+/// (atomically reserve + persist the index) vs preview behavior (peek the
+/// next index without allocating).
+fn resolve_change_address(
+    db: &Storage,
+    session: &crate::api::auth::Session,
+    network: crate::config::Network,
+    auto_change: bool,
+    change_opt: Option<&str>,
+    reserve: bool,
+) -> Result<ResolvedChange, ApiError> {
+    use crate::wallet::hd::AddressPurpose;
+    let mut warnings = Vec::new();
+    if let Some(manual) = change_opt {
+        let (cv, ch) = wallet::decode_address(manual)
+            .map_err(|e| ApiError::bad_request(&format!("bad change address: {e}")))?;
+        if cv != network.p2pkh_prefix() {
+            return Err(ApiError::bad_request(
+                "change address is for another network",
+            ));
+        }
+        let spk = wallet::p2pkh_script(&ch);
+        // Advanced override: warn on foreign or previously exposed targets.
+        match db.find_address_by_string(&session.wallet, manual) {
+            Ok(Some(row)) if row.exposure == crate::storage::Exposure::Exposed => {
+                warnings.push(
+                    "manual change address was previously exposed; prefer automatic change"
+                        .to_string(),
+                );
+            }
+            Ok(Some(_)) => {}
+            _ => {
+                if find_owned_key(
+                    db,
+                    &session.wallet,
+                    &session.seed,
+                    network,
+                    session.derivation,
+                    &spk,
+                )
+                .is_none()
+                {
+                    warnings.push(
+                        "manual change address is not controlled by this wallet; funds will leave the wallet"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        return Ok(ResolvedChange {
+            address: manual.to_string(),
+            spk,
+            auto: false,
+            index: None,
+            warnings,
+        });
+    }
+    if !auto_change {
+        return Err(ApiError::bad_request(
+            "automatic change is disabled and no manual change address was given; pass change or enable automatic change",
+        ));
+    }
+    let idx = if reserve {
+        db.reserve_change_index(&session.wallet)
+            .map_err(|e| ApiError::internal(&e.to_string()))?
+    } else {
+        db.peek_change_index(&session.wallet)
+            .map_err(|e| ApiError::internal(&e.to_string()))?
+    };
+    let addr = Wallet::address_at_full(
+        &session.seed,
+        network,
+        session.derivation,
+        AddressPurpose::Change,
+        idx,
+    )
+    .map_err(|e| ApiError::internal(&e.to_string()))?;
+    if reserve {
+        // Persist BEFORE the caller signs or broadcasts; abort the build on
+        // storage failure rather than signing to an untracked address.
+        db.record_address(
+            &session.wallet,
+            AddressPurpose::Change,
+            idx,
+            &addr.address,
+            &addr.pubkey_compressed,
+            &addr.script_pubkey,
+            crate::api::auth::now_unix(),
+        )
+        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    } else {
+        warnings.push(
+            "preview change address is indicative (peeked, not reserved); the build reserves the next index"
+                .to_string(),
+        );
+    }
+    Ok(ResolvedChange {
+        address: addr.address,
+        spk: addr.script_pubkey,
+        auto: true,
+        index: Some(idx),
+        warnings,
+    })
+}
+
+/// Select UTXOs (exposed-first) and build the unsigned TX_BASE template.
 ///
 /// `extra_koinu` is the carrier lockup for reveal modes (funded at max-parts,
 /// spent at actual). When `first_is_change` (reveal modes), the change output
@@ -642,14 +962,23 @@ struct FundedBase {
 /// (pinned upstream rule), so output 0 must be the change — which funding
 /// guarantees covers the max lockup. The reserve is part of the change output,
 /// not additional spend, so the implicit fee stays exactly `fee_koinu`.
+///
+/// Change policy: exact-amount spends produce no change output; dust change
+/// (below the configured threshold) is folded into the fee with disclosure;
+/// otherwise a fresh auto-generated change address is used unless the caller
+/// passes the advanced manual override. `reserve` distinguishes builds
+/// (allocate + persist) from previews (peek).
+#[allow(clippy::too_many_arguments)]
 fn fund_base(
     state: &ApiState,
+    session: &crate::api::auth::Session,
     to: &str,
     amount_koinu: i64,
     fee_opt: Option<i64>,
     change_opt: Option<&str>,
     extra_koinu: i64,
     first_is_change: bool,
+    reserve: bool,
 ) -> Result<FundedBase, ApiError> {
     if amount_koinu <= 0 {
         return Err(ApiError::bad_request("amount_koinu must be positive"));
@@ -665,89 +994,142 @@ fn fund_base(
     }
     let dest_spk = wallet::p2pkh_script(&hash);
     let db = open_db(state)?;
-    let candidates: Vec<Utxo> = db
+    let stored = db
         .list_utxos(None)
-        .map_err(|e| ApiError::internal(&e.to_string()))?
-        .iter()
-        .map(Into::into)
-        .collect();
-    if candidates.is_empty() {
+        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    if stored.is_empty() {
         return Err(ApiError::bad_request(
             "no tracked UTXOs (fund the wallet / add UTXOs first)",
         ));
     }
+    // Exposure ranks per UTXO script: exposed 0, unknown/untracked 1, hidden 2.
+    let mut ranks: std::collections::HashMap<Vec<u8>, u8> = std::collections::HashMap::new();
+    for u in &stored {
+        let rank = match db.find_address_by_string(&session.wallet, &u.address) {
+            Ok(Some(row)) => match row.exposure {
+                crate::storage::Exposure::Exposed => 0,
+                crate::storage::Exposure::Unknown => 1,
+                crate::storage::Exposure::Hidden => 2,
+            },
+            _ => 1,
+        };
+        ranks.entry(u.spk.clone()).or_insert(rank);
+    }
+    let candidates: Vec<Utxo> = stored.iter().map(Into::into).collect();
     let need = amount_koinu
         .saturating_add(fee_koinu)
         .saturating_add(extra_koinu);
-    let selection =
-        select_utxos(&candidates, need).map_err(|e| ApiError::bad_request(&e.to_string()))?;
+    let selection = crate::transaction::utxo::select_utxos_ranked(&candidates, need, &|u| {
+        ranks.get(&u.script_pubkey).copied().unwrap_or(1)
+    })
+    .map_err(|e| ApiError::bad_request(&e.to_string()))?;
     let change_value = selection
         .change(need)
         .map_err(|e| ApiError::bad_request(&e.to_string()))?;
-    let change_addr_spk = |change_addr: &str| -> Result<Vec<u8>, ApiError> {
-        let (cv, ch) = wallet::decode_address(change_addr)
-            .map_err(|e| ApiError::bad_request(&format!("bad change address: {e}")))?;
-        if cv != state.network.p2pkh_prefix() {
-            return Err(ApiError::bad_request(
-                "change address is for another network",
-            ));
-        }
-        Ok(wallet::p2pkh_script(&ch))
-    };
-    let (vout, change_value, change_spk) = if first_is_change {
-        // Change-full output first: inputs - amount - fee (>= extra by funding).
-        let change_full = selection
-            .total_koinu
-            .checked_sub(amount_koinu)
-            .and_then(|v| v.checked_sub(fee_koinu))
-            .filter(|v| *v > 0)
-            .ok_or_else(|| ApiError::bad_request("selection cannot cover amount+fee"))?;
-        if change_full < extra_koinu {
-            return Err(ApiError::bad_request(&format!(
-                "change {change_full} koinu cannot cover the {extra_koinu} koinu carrier lockup; add funds"
-            )));
-        }
-        let change_addr = change_opt.ok_or_else(|| {
-            ApiError::bad_request(
-                "reveal modes always produce change (carrier lockup source); pass a change address",
+    let mut warnings = Vec::new();
+    let mut dust_to_fee_koinu = 0i64;
+    let (vout, change_value, change_spk, change_address, change_auto, change_index) =
+        if first_is_change {
+            // Change-full output first: inputs - amount - fee (>= extra by funding).
+            let change_full = selection
+                .total_koinu
+                .checked_sub(amount_koinu)
+                .and_then(|v| v.checked_sub(fee_koinu))
+                .filter(|v| *v > 0)
+                .ok_or_else(|| ApiError::bad_request("selection cannot cover amount+fee"))?;
+            if change_full < extra_koinu {
+                return Err(ApiError::bad_request(&format!(
+                    "change {change_full} koinu cannot cover the {extra_koinu} koinu carrier lockup; add funds"
+                )));
+            }
+            let mut resolved = resolve_change_address(
+                &db,
+                session,
+                state.network,
+                cfg.wallet.auto_change,
+                change_opt,
+                reserve,
+            )?;
+            warnings.append(&mut resolved.warnings);
+            let ResolvedChange {
+                address: addr,
+                spk,
+                auto,
+                index: idx,
+                ..
+            } = resolved;
+            (
+                vec![
+                    TxOut {
+                        value_koinu: change_full,
+                        script_pubkey: spk.clone(),
+                    },
+                    TxOut {
+                        value_koinu: amount_koinu,
+                        script_pubkey: dest_spk,
+                    },
+                ],
+                change_full,
+                Some(spk),
+                Some(addr),
+                auto,
+                idx,
             )
-        })?;
-        let spk = change_addr_spk(change_addr)?;
-        (
-            vec![
-                TxOut {
-                    value_koinu: change_full,
+        } else {
+            let mut vout = vec![TxOut {
+                value_koinu: amount_koinu,
+                script_pubkey: dest_spk,
+            }];
+            let mut change_spk = None;
+            let mut change_address = None;
+            let mut change_auto = false;
+            let mut change_index = None;
+            let mut change_value = change_value;
+            if change_value > 0 && change_value < cfg.wallet.dust_threshold_koinu {
+                // Dust: no output; the amount joins the fee (disclosed below
+                // and in the response — never a silent fee change).
+                dust_to_fee_koinu = change_value;
+                warnings.push(format!(
+                    "change {change_value} koinu is below the dust threshold {} and will be added to the fee",
+                    cfg.wallet.dust_threshold_koinu
+                ));
+                change_value = 0;
+            }
+            if change_value > 0 {
+                let mut resolved = resolve_change_address(
+                    &db,
+                    session,
+                    state.network,
+                    cfg.wallet.auto_change,
+                    change_opt,
+                    reserve,
+                )?;
+                warnings.append(&mut resolved.warnings);
+                let ResolvedChange {
+                    address: addr,
+                    spk,
+                    auto,
+                    index: idx,
+                    ..
+                } = resolved;
+                vout.push(TxOut {
+                    value_koinu: change_value,
                     script_pubkey: spk.clone(),
-                },
-                TxOut {
-                    value_koinu: amount_koinu,
-                    script_pubkey: dest_spk,
-                },
-            ],
-            change_full,
-            Some(spk),
-        )
-    } else {
-        let mut vout = vec![TxOut {
-            value_koinu: amount_koinu,
-            script_pubkey: dest_spk,
-        }];
-        let mut change_spk = None;
-        if change_value > 0 {
-            let change_addr = change_opt.ok_or_else(|| {
-                ApiError::bad_request(&format!(
-                    "inputs exceed amount+fee by {change_value} koinu; pass change address"
-                ))
-            })?;
-            let spk = change_addr_spk(change_addr)?;
-            vout.push(TxOut {
-                value_koinu: change_value,
-                script_pubkey: spk.clone(),
-            });
-            change_spk = Some(spk);
-        }
-        (vout, change_value, change_spk)
-    };
+                });
+                change_spk = Some(spk);
+                change_address = Some(addr);
+                change_auto = auto;
+                change_index = idx;
+            }
+            (
+                vout,
+                change_value,
+                change_spk,
+                change_address,
+                change_auto,
+                change_index,
+            )
+        };
     let vin = selection
         .inputs
         .iter()
@@ -758,7 +1140,12 @@ fn fund_base(
         selection,
         change_value,
         change_spk,
+        change_address,
+        change_auto,
+        change_index,
+        dust_to_fee_koinu,
         fee_koinu,
+        warnings,
     })
 }
 
@@ -777,20 +1164,30 @@ pub async fn send_preview(
     headers: HeaderMap,
     Json(req): Json<PreviewReq>,
 ) -> Result<Response, ApiError> {
-    AuthSession::require(&state, &headers)?;
+    let session = AuthSession::require(&state, &headers)?.0;
+    let session = state
+        .sessions
+        .get(&session.id)
+        .ok_or_else(|| ApiError::unauthorized("session expired; log in again"))?;
     let mode = TxMode::parse(&req.mode).ok_or_else(|| ApiError::bad_request("unknown mode"))?;
     // Fund at max-parts so the preview covers the worst case.
     let est = estimate_for(mode, &state);
     let funded = fund_base(
         &state,
+        &session,
         &req.to,
         req.amount_koinu,
         req.fee_koinu,
         req.change.as_deref(),
         est.carrier_total_max_koinu,
         mode.wants_reveal(),
+        false,
     )?;
     let base_hex = hex::encode(funded.base.serialize());
+    let mut warnings =
+        vec!["Preview only: nothing signed, nothing stored, nothing broadcast.".to_string()];
+    warnings.extend(funded.warnings.clone());
+    warnings.push(HONESTY.to_string());
     Ok(api_json(
         StatusCode::OK,
         &serde_json::json!({
@@ -800,16 +1197,18 @@ pub async fn send_preview(
             "to": req.to,
             "amount_koinu": req.amount_koinu,
             "change_koinu": funded.change_value,
+            "change_address": funded.change_address.clone(),
+            "change_auto": funded.change_auto,
+            "txr_dest_address": if mode.wants_reveal() { funded.change_address } else { None },
+            "dust_to_fee_koinu": funded.dust_to_fee_koinu,
+            "effective_fee_koinu": funded.fee_koinu.saturating_add(funded.dust_to_fee_koinu),
             "fee_koinu": funded.fee_koinu,
             "carrier_reserve_max_koinu": est.carrier_total_max_koinu,
             "estimate": est,
             "unsigned_base_hex": base_hex,
             "unsigned_template_id": funded.base.txid_hex(),
             "signed": false,
-            "warnings": [
-                "Preview only: nothing signed, nothing stored, nothing broadcast.",
-                HONESTY,
-            ],
+            "warnings": warnings,
         }),
     ))
 }
@@ -830,15 +1229,31 @@ pub struct BuildReq {
 /// [`crate::transaction::TxError`]) can map failures.
 fn sign_all_inputs(
     tx: &mut TxTemplate,
+    db: &Storage,
     session: &crate::api::auth::Session,
     network: crate::config::Network,
     input_spks: &[Vec<u8>],
 ) -> Result<(), String> {
     for (i, spk) in input_spks.iter().enumerate() {
-        let index = find_owned_index(&session.seed, network, spk).ok_or_else(|| {
-            format!("input {i} spends an output this wallet cannot sign (unknown derivation index)")
+        let key = find_owned_key(
+            db,
+            &session.wallet,
+            &session.seed,
+            network,
+            session.derivation,
+            spk,
+        )
+        .ok_or_else(|| {
+            format!("input {i} spends an output this wallet cannot sign (unknown derivation branch/index)")
         })?;
-        let sk = wallet::derive_ecdsa_sk(&session.seed, index).map_err(|e| e.to_string())?;
+        let sk = wallet::hd::derive_sk(
+            &session.seed,
+            network,
+            session.derivation,
+            key.purpose,
+            key.index,
+        )
+        .map_err(|e| e.to_string())?;
         crate::transaction::sign::sign_p2pkh_input(tx, i, spk, &sk).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -899,12 +1314,14 @@ pub async fn send_build(
         .map_err(|e| ApiError::internal(&e.to_string()))?;
     let funded = fund_base(
         &state,
+        &session,
         &req.to,
         req.amount_koinu,
         req.fee_koinu,
         req.change.as_deref(),
         max_parts as i64 * carrier_each,
         mode.wants_reveal(),
+        true,
     )?;
     let input_spks: Vec<Vec<u8>> = funded
         .selection
@@ -919,7 +1336,7 @@ pub async fn send_build(
     // Standard: sign inputs, store, done.
     if pq_algo.is_none() {
         let mut tx = funded.base.clone();
-        sign_all_inputs(&mut tx, &session, state.network, &input_spks)
+        sign_all_inputs(&mut tx, &db, &session, state.network, &input_spks)
             .map_err(|e| ApiError::bad_request(&e))?;
         let txid = tx.txid_hex();
         let raw_hex = hex::encode(tx.serialize());
@@ -944,6 +1361,12 @@ pub async fn send_build(
                 "txc_txid": txid,
                 "selection": selection_json(&funded.selection),
                 "fee_koinu": funded.fee_koinu,
+                "change_address": funded.change_address,
+                "change_auto": funded.change_auto,
+                "change_index": funded.change_index,
+                "dust_to_fee_koinu": funded.dust_to_fee_koinu,
+                "effective_fee_koinu": funded.fee_koinu.saturating_add(funded.dust_to_fee_koinu),
+                "warnings": funded.warnings,
                 "broadcast": {"done": false, "hint": "NOT broadcast. POST /api/send/broadcast {txid, confirm:true} to broadcast."},
                 "honesty": HONESTY,
             }),
@@ -985,7 +1408,7 @@ pub async fn send_build(
         &key.pk,
         |_| Ok(pq_sig.clone()),
         &input_spks[0],
-        |tx| sign_all_inputs(tx, &session, network, &input_spks).map_err(TxError::Sign),
+        |tx| sign_all_inputs(tx, &db, &session, network, &input_spks).map_err(TxError::Sign),
         actual_parts,
         carrier_each,
         cfg.wallet.tx_r_per_kb_koinu,
@@ -1071,7 +1494,10 @@ pub async fn send_build(
     for u in &funded.selection.inputs {
         let _ = db.delete_utxo(&u.txid_hex(), u.vout);
     }
-    let total_fee = funded.fee_koinu.saturating_add(prepared.txr_fee_koinu);
+    let total_fee = funded
+        .fee_koinu
+        .saturating_add(prepared.txr_fee_koinu)
+        .saturating_add(funded.dust_to_fee_koinu);
     Ok(api_json(
         StatusCode::CREATED,
         &serde_json::json!({
@@ -1090,10 +1516,15 @@ pub async fn send_build(
             "parts": actual_parts,
             "selection": selection_json(&funded.selection),
             "fee_koinu": funded.fee_koinu,
+            "change_address": funded.change_address,
+            "change_auto": funded.change_auto,
+            "change_index": funded.change_index,
+            "dust_to_fee_koinu": funded.dust_to_fee_koinu,
             "carrier_each_koinu": if actual_parts == 0 { 0 } else { carrier_each },
             "reveal": txr_json,
             "txr_fee_koinu": prepared.txr_fee_koinu,
             "total_fee_koinu": total_fee,
+            "warnings": funded.warnings,
             "broadcast": {"done": false, "hint": "NOT broadcast. POST /api/send/broadcast-pair {txc_txid, confirm:true} to broadcast TX_C then TX_R in sequence after review."},
             "honesty": HONESTY,
         }),
@@ -1181,6 +1612,130 @@ pub async fn send_broadcast(
     ))
 }
 
+/// Mark owned addresses spent by an accepted broadcast as exposed.
+/// `fetch_raw` resolves prev-tx hex by display txid (backend-specific).
+/// Best-effort by design: unparseable data or fetch failures mark nothing
+/// (unknown stays unknown, never flips to hidden); returns newly-marked
+/// count for observability. Unsigned inputs reveal nothing and are skipped.
+pub fn mark_broadcast_exposure(
+    db: &Storage,
+    raw_hex: &str,
+    fetch_raw: &dyn Fn(&str) -> Result<Option<String>, String>,
+) -> usize {
+    let raw = match hex::decode(raw_hex.trim()) {
+        Ok(r) => r,
+        Err(_) => return 0,
+    };
+    let tx = match parse_legacy(&raw) {
+        Ok(t) => t,
+        Err(_) => return 0,
+    };
+    let mut marked = 0;
+    for vin in &tx.vin {
+        if vin.script_sig.is_empty() {
+            continue;
+        }
+        let prev_txid = crate::transaction::serial_to_txid_hex(&vin.prev_txid);
+        let prev_hex = match fetch_raw(&prev_txid) {
+            Ok(Some(h)) => h,
+            _ => continue,
+        };
+        let prev_bytes = match hex::decode(prev_hex.trim()) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let prev_tx = match parse_legacy(&prev_bytes) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let Some(spent) = prev_tx.vout.get(vin.vout as usize) else {
+            continue;
+        };
+        let owners = match db.find_addresses_by_spk_global(&spent.script_pubkey) {
+            Ok(o) => o,
+            Err(_) => continue,
+        };
+        for o in owners {
+            if o.exposure != crate::storage::Exposure::Exposed
+                && db.mark_exposed(&o.wallet, &o.purpose, o.idx).is_ok()
+            {
+                marked += 1;
+            }
+        }
+    }
+    marked
+}
+
+/// Best-effort exposure marking for one accepted broadcast, any backend.
+/// Never fails the broadcast: every error collapses to "marked nothing".
+fn mark_accepted_exposure(
+    cfg: &crate::config::Config,
+    network: crate::config::Network,
+    raw_hex: &str,
+) -> usize {
+    let db = match Storage::open(&cfg.wallet.db_path) {
+        Ok(d) => d,
+        Err(_) => return 0,
+    };
+    match cfg.blockchain.backend.as_str() {
+        "mock" | "electrum" => {
+            let policy = BroadcastPolicy::from_config(network, &cfg.security);
+            let provider = match chain_provider_boxed(cfg, network, &policy) {
+                Ok(p) => p,
+                Err(_) => return 0,
+            };
+            mark_broadcast_exposure(&db, raw_hex, &|txid| {
+                provider.raw_tx(txid).map_err(|e| e.to_string())
+            })
+        }
+        "core-rpc" => {
+            let provider = match CoreRpcProvider::new(
+                network,
+                &cfg.blockchain.core_rpc_url,
+                &cfg.blockchain.core_rpc_user,
+            ) {
+                Ok(p) => p,
+                Err(_) => return 0,
+            };
+            let password = match rpc_password() {
+                Some(p) => p,
+                None => return 0,
+            };
+            mark_broadcast_exposure(&db, raw_hex, &|txid| {
+                provider
+                    .live_raw_tx(&password, txid)
+                    .map_err(|e| e.to_string())
+            })
+        }
+        "third-party" => {
+            let base = match cfg.blockchain.third_party_url.clone() {
+                Some(b) => b,
+                None => return 0,
+            };
+            let provider = match ThirdPartyProvider::new(network, &base) {
+                Ok(p) => p,
+                Err(_) => return 0,
+            };
+            mark_broadcast_exposure(&db, raw_hex, &|txid| match crate::blockchain::http::get(
+                &provider.tx_url(txid),
+                Duration::from_secs(10),
+            ) {
+                Ok((200, body)) => {
+                    let v: serde_json::Value = serde_json::from_slice(&body)
+                        .map_err(|e| format!("third-party json: {e}"))?;
+                    Ok(v.as_str()
+                        .or_else(|| v.get("raw_hex").and_then(|x| x.as_str()))
+                        .or_else(|| v.get("hex").and_then(|x| x.as_str()))
+                        .map(str::to_string))
+                }
+                Ok(_) => Ok(None),
+                Err(e) => Err(format!("third-party: {e}")),
+            })
+        }
+        _ => 0,
+    }
+}
+
 /// Blocking broadcast through the configured backend. Returns (txid, note).
 fn broadcast_via(
     cfg: &crate::config::Config,
@@ -1202,6 +1757,7 @@ fn broadcast_via(
             let txid = provider
                 .broadcast(raw_hex, BroadcastConfirm::confirmed())
                 .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+            let _ = mark_accepted_exposure(cfg, network, raw_hex);
             Ok((
                 txid,
                 "mock backend: validated and recorded locally; NOT sent to any network".to_string(),
@@ -1219,6 +1775,7 @@ fn broadcast_via(
             let txid = provider
                 .live_broadcast(&password, policy, raw_hex, BroadcastConfirm::confirmed())
                 .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+            let _ = mark_accepted_exposure(cfg, network, raw_hex);
             Ok((txid, "broadcast via Dogecoin Core RPC".to_string()))
         }
         "electrum" => {
@@ -1231,6 +1788,7 @@ fn broadcast_via(
             let txid = provider
                 .broadcast(raw_hex, BroadcastConfirm::confirmed())
                 .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+            let _ = mark_accepted_exposure(cfg, network, raw_hex);
             Ok((txid, "broadcast via Electrum".to_string()))
         }
         "third-party" => {
@@ -1256,6 +1814,7 @@ fn broadcast_via(
                 .get("txid")
                 .and_then(|t| t.as_str())
                 .ok_or_else(|| ApiError::bad_request("third-party response has no txid"))?;
+            let _ = mark_accepted_exposure(cfg, network, raw_hex);
             Ok((
                 txid.to_string(),
                 "broadcast via third-party REST".to_string(),
@@ -1654,6 +2213,11 @@ pub fn broadcast_pair_inner_with(
     };
     let _ = db.record_pair_attempt(&pair.txc_txid, attempts, now, err_note);
     let _ = db.set_pair_state(&pair.txc_txid, new_state, now, None);
+    // Spent inputs reveal their pubkeys: mark owned funders exposed.
+    let _ = mark_accepted_exposure(cfg, network, &pair.txc_hex);
+    if let Some(hex) = pair.txr_hex.as_deref() {
+        let _ = mark_accepted_exposure(cfg, network, hex);
+    }
     Ok(serde_json::json!({
         "ok": true,
         "txc": txc_json,
@@ -3221,7 +3785,9 @@ fn settings_json(state: &ApiState) -> serde_json::Value {
             "tx_c_min_koinu": cfg.wallet.tx_c_min_koinu,
             "tx_r_per_kb_koinu": cfg.wallet.tx_r_per_kb_koinu,
             "carrier_output_koinu": cfg.wallet.carrier_output_koinu,
+            "dust_threshold_koinu": cfg.wallet.dust_threshold_koinu,
         },
+        "auto_change": cfg.wallet.auto_change,
         "argon2": {
             "m_cost_kib": cfg.security.argon2_m_cost_kib,
             "t_cost": cfg.security.argon2_t_cost,
@@ -3260,6 +3826,8 @@ pub struct SettingsUpdate {
     pub tx_c_min_koinu: Option<i64>,
     pub tx_r_per_kb_koinu: Option<i64>,
     pub carrier_output_koinu: Option<i64>,
+    pub dust_threshold_koinu: Option<i64>,
+    pub auto_change: Option<bool>,
     pub default_algorithm: Option<String>,
 }
 
@@ -3338,6 +3906,17 @@ pub async fn settings_update(
         }
         cfg.wallet.carrier_output_koinu = v;
     }
+    if let Some(v) = req.dust_threshold_koinu {
+        if v < 0 {
+            return Err(ApiError::bad_request(
+                "dust_threshold_koinu must not be negative",
+            ));
+        }
+        cfg.wallet.dust_threshold_koinu = v;
+    }
+    if let Some(v) = req.auto_change {
+        cfg.wallet.auto_change = v;
+    }
     if let Some(a) = req.default_algorithm.as_deref() {
         if Algorithm::parse(a).filter(|x| x.is_pq()).is_none() {
             return Err(ApiError::bad_request(
@@ -3386,26 +3965,42 @@ pub async fn backup_export(
             .load_wallet(&name)
             .map_err(|e| ApiError::internal(&e.to_string()))?
             .expect("listed wallet exists");
+        let next_change = db.peek_change_index(&w.name).ok();
         wallets.push(crate::storage::backup::BackupWallet {
-            name: w.name,
+            name: w.name.clone(),
             network: network.clone(),
             salt_hex: hex::encode(w.salt),
             m_cost_kib: w.kdf.m_cost_kib,
             t_cost: w.kdf.t_cost,
             p_cost: w.kdf.p_cost,
             sealed_seed_hex: hex::encode(&w.sealed_seed),
+            derivation: Some(w.derivation.name().to_string()),
+            next_change_idx: next_change,
         });
     }
     let kdf = kdf_from_state(&state)?;
-    let json =
-        crate::storage::backup::export_backup(req.envelope_password.as_bytes(), kdf, &wallets)
-            .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+    let addresses = db
+        .list_addresses(None, None)
+        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    let pairs = db
+        .list_pairs(10000)
+        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    let json = crate::storage::backup::export_backup(
+        req.envelope_password.as_bytes(),
+        kdf,
+        &wallets,
+        &addresses,
+        &pairs,
+    )
+    .map_err(|e| ApiError::bad_request(&e.to_string()))?;
     let backup: serde_json::Value =
         serde_json::from_str(&json).map_err(|e| ApiError::internal(&e.to_string()))?;
     Ok(api_json(
         StatusCode::OK,
         &serde_json::json!({
             "wallets": wallets.len(),
+            "addresses": addresses.len(),
+            "pairs": pairs.len(),
             "backup": backup,
             "note": "encrypted envelope; store offline. Envelope password SHOULD differ from wallet passwords.",
         }),
@@ -3427,14 +4022,14 @@ pub async fn backup_import(
     if req.envelope_password.is_empty() {
         return Err(ApiError::bad_request("envelope_password is required"));
     }
-    let wallets = crate::storage::backup::import_backup(
+    let restored = crate::storage::backup::import_backup(
         req.envelope_password.as_bytes(),
         &req.backup.to_string(),
     )
     .map_err(|e| ApiError::bad_request(&format!("backup rejected: {e}")))?;
     let db = open_db(&state)?;
     let (mut imported, mut skipped) = (0u32, 0u32);
-    for b in &wallets {
+    for b in &restored.wallets {
         let salt: [u8; 16] = hex::decode(&b.salt_hex)
             .ok()
             .and_then(|v| v.try_into().ok())
@@ -3449,16 +4044,71 @@ pub async fn backup_import(
             salt,
             kdf,
             sealed_seed,
+            // v1 backups predate derivation tags; v2 restore sets this
+            // from the payload (see backup import below).
+            derivation: crate::wallet::hd::Derivation::parse(
+                b.derivation.as_deref().unwrap_or("legacy"),
+            )
+            .unwrap_or(crate::wallet::hd::Derivation::Legacy),
         };
         match db.save_wallet(&w) {
             Ok(()) => imported += 1,
             Err(wallet::WalletError::AlreadyExists(_)) => skipped += 1,
             Err(e) => return Err(ApiError::internal(&e.to_string())),
         }
+        // Restore the change counter (never backwards; v1 backups skip).
+        if let Some(next) = b.next_change_idx {
+            let _ = db.ensure_change_index(&b.name, next);
+        }
+    }
+    // v2 payload: tracked addresses (first-wins) + PQ pairs (idempotent
+    // upsert). v1 backups restore wallets only; rescans refill the rest.
+    let mut restored_addrs = 0u32;
+    for a in &restored.addresses {
+        if crate::wallet::hd::AddressPurpose::parse(&a.purpose).is_none() {
+            continue;
+        }
+        let purpose = crate::wallet::hd::AddressPurpose::parse(&a.purpose).expect("checked");
+        if db
+            .record_address(
+                &a.wallet,
+                purpose,
+                a.idx,
+                &a.address,
+                &a.pubkey,
+                &a.spk,
+                a.created_at,
+            )
+            .is_ok()
+        {
+            restored_addrs += 1;
+            if a.exposure == crate::storage::Exposure::Exposed {
+                let _ = db.mark_exposed(&a.wallet, &a.purpose, a.idx);
+            }
+        }
+    }
+    let mut restored_pairs = 0u32;
+    for p in &restored.pairs {
+        if db.save_pair(p).is_ok() {
+            restored_pairs += 1;
+        }
+    }
+    // Belt & braces: counter covers the highest restored change index too
+    // (protects against a backup whose counter row was lost).
+    for a in &restored.addresses {
+        if a.purpose == "change" {
+            let _ = db.ensure_change_index(&a.wallet, a.idx.saturating_add(1));
+        }
     }
     Ok(api_json(
         StatusCode::OK,
-        &serde_json::json!({"imported": imported, "skipped": skipped, "total": wallets.len()}),
+        &serde_json::json!({
+            "imported": imported,
+            "skipped": skipped,
+            "total": restored.wallets.len(),
+            "addresses": restored_addrs,
+            "pairs": restored_pairs,
+        }),
     ))
 }
 
@@ -3523,12 +4173,21 @@ pub async fn utxo_add(
         .sessions
         .get(&session.id)
         .ok_or_else(|| ApiError::unauthorized("session expired; log in again"))?;
-    if find_owned_index(&session.seed, state.network, &spk).is_none() {
+    let db = open_db(&state)?;
+    if find_owned_key(
+        &db,
+        &session.wallet,
+        &session.seed,
+        state.network,
+        session.derivation,
+        &spk,
+    )
+    .is_none()
+    {
         return Err(ApiError::bad_request(
-            "address is not derived from the logged-in wallet (indices 0-63)",
+            "address is not derived from the logged-in wallet (receive/change branches)",
         ));
     }
-    let db = open_db(&state)?;
     db.upsert_utxo(&StoredUtxo {
         txid_hex: req.txid.to_lowercase(),
         vout: req.vout,
@@ -3659,9 +4318,19 @@ pub async fn utxo_sync(
         .sessions
         .get(&session.id)
         .ok_or_else(|| ApiError::unauthorized("session expired; log in again"))?;
-    if find_owned_index(&session.seed, state.network, &spk).is_none() {
+    let db = open_db(&state)?;
+    if find_owned_key(
+        &db,
+        &session.wallet,
+        &session.seed,
+        state.network,
+        session.derivation,
+        &spk,
+    )
+    .is_none()
+    {
         return Err(ApiError::bad_request(
-            "address is not derived from the logged-in wallet (indices 0-63)",
+            "address is not derived from the logged-in wallet (receive/change branches)",
         ));
     }
     let network = state.network;
@@ -3710,6 +4379,267 @@ pub async fn utxo_sync(
     Ok(api_json(StatusCode::CREATED, &out))
 }
 
+/// GET /api/exposure/summary: wallet-level quantum-exposure dashboard
+/// (local tracked view; chain truth via sync + rescan). Exposure here means
+/// *public-key visibility*, which is NOT post-quantum consensus security.
+pub async fn exposure_summary(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let session = AuthSession::require(&state, &headers)?.0;
+    let db = open_db(&state)?;
+    let addrs = db
+        .list_addresses(Some(&session.wallet), None)
+        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    let mut balances: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for u in db
+        .list_utxos(None)
+        .map_err(|e| ApiError::internal(&e.to_string()))?
+    {
+        *balances.entry(u.address.clone()).or_insert(0) = balances
+            .get(&u.address)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(u.value_koinu);
+    }
+    let mut hidden_balance = 0i64;
+    let mut exposed_balance = 0i64;
+    let mut unknown_balance = 0i64;
+    let (mut hidden_n, mut exposed_n, mut unknown_n) = (0u32, 0u32, 0u32);
+    let mut change_n = 0u32;
+    let mut fresh_n = 0u32;
+    for a in &addrs {
+        let bal = balances.get(&a.address).copied().unwrap_or(0);
+        match a.exposure {
+            crate::storage::Exposure::Hidden => {
+                hidden_balance = hidden_balance.saturating_add(bal);
+                hidden_n += 1;
+                if bal == 0 {
+                    fresh_n += 1;
+                }
+            }
+            crate::storage::Exposure::Exposed => {
+                exposed_balance = exposed_balance.saturating_add(bal);
+                exposed_n += 1;
+            }
+            crate::storage::Exposure::Unknown => {
+                unknown_balance = unknown_balance.saturating_add(bal);
+                unknown_n += 1;
+            }
+        }
+        if a.purpose == "change" {
+            change_n += 1;
+        }
+    }
+    // Untracked-address UTXOs (shouldn't happen; fail visible, not hidden).
+    let tracked_total = hidden_balance
+        .saturating_add(exposed_balance)
+        .saturating_add(unknown_balance);
+    let wallet_total = db
+        .tracked_balance_koinu(None)
+        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    if wallet_total > tracked_total {
+        unknown_balance = unknown_balance.saturating_add(wallet_total - tracked_total);
+    }
+    let total = hidden_balance
+        .saturating_add(exposed_balance)
+        .saturating_add(unknown_balance);
+    let exposed_pct = if total > 0 {
+        (exposed_balance.max(0) as i128 * 100 / total as i128) as u32
+    } else {
+        0
+    };
+    let pq_verified = db
+        .list_pairs_in_states(&["pq_verified"])
+        .map_err(|e| ApiError::internal(&e.to_string()))?
+        .len();
+    Ok(api_json(
+        StatusCode::OK,
+        &serde_json::json!({
+            "total_balance_koinu": total,
+            "hidden_balance_koinu": hidden_balance,
+            "exposed_balance_koinu": exposed_balance,
+            "unknown_balance_koinu": unknown_balance,
+            "exposed_pct": exposed_pct,
+            "hidden_addresses": hidden_n,
+            "exposed_addresses": exposed_n,
+            "unknown_addresses": unknown_n,
+            "fresh_addresses": fresh_n,
+            "change_addresses": change_n,
+            "pq_verified_pairs": pq_verified,
+            "note": "Exposure tracks public-key visibility only; it is not post-quantum consensus security, and this wallet never claims to be quantum-proof.",
+            "honesty": HONESTY,
+        }),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+pub struct RescanReq {
+    /// receive | change | all (default all).
+    pub purpose: Option<String>,
+    /// Max addresses to scan (default 100, cap 500).
+    pub limit: Option<u32>,
+    /// Max history txs per address, most recent first (default 25, cap 200).
+    pub tx_cap: Option<usize>,
+}
+
+/// POST /api/exposure/rescan: prove or clear exposure per address from
+/// chain history. An address is Exposed only on positive proof (a signed
+/// input spending one of its outputs, mempool included); a fully scanned
+/// address with no proof becomes Hidden; anything incomplete stays Unknown.
+/// Electrum backend only (address history); other backends explain why.
+pub async fn exposure_rescan(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<RescanReq>,
+) -> Result<Response, ApiError> {
+    let session = Authed::require(&state, &headers)?.0;
+    let session = state
+        .sessions
+        .get(&session.id)
+        .ok_or_else(|| ApiError::unauthorized("session expired; log in again"))?;
+    let cfg = state.config();
+    let network = state.network;
+    let db_path = state.db_path.clone();
+    let wallet = session.wallet.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        rescan_exposure_inner(&db_path, &cfg, network, &wallet, &req)
+    })
+    .await
+    .map_err(|e| ApiError::internal(&format!("rescan task: {e}")))??;
+    Ok(api_json(StatusCode::OK, &out))
+}
+
+/// Rescan engine (blocking). See [`exposure_rescan`].
+pub fn rescan_exposure_inner(
+    db_path: &str,
+    cfg: &crate::config::Config,
+    network: crate::config::Network,
+    wallet: &str,
+    req: &RescanReq,
+) -> Result<serde_json::Value, ApiError> {
+    use crate::blockchain::electrum::{scripthash_hex, ElectrumClient};
+    if cfg.blockchain.backend != "electrum" {
+        return Err(ApiError::bad_request(
+            "exposure rescan needs the electrum backend (address history); core-rpc has no address index, so exposure there is tracked from this wallet's own broadcasts only",
+        ));
+    }
+    let url =
+        cfg.blockchain.electrum_url.clone().ok_or_else(|| {
+            ApiError::bad_request("exposure rescan needs electrum_url in settings")
+        })?;
+    let client =
+        ElectrumClient::new(network, &url).map_err(|e| ApiError::bad_request(&e.to_string()))?;
+    let purpose = match req.purpose.as_deref() {
+        None | Some("all") => None,
+        Some("receive") | Some("change") => req.purpose.as_deref(),
+        _ => return Err(ApiError::bad_request("purpose must be receive|change|all")),
+    };
+    let limit = req.limit.unwrap_or(100).min(500) as usize;
+    let tx_cap = req.tx_cap.unwrap_or(25).min(200);
+    let db = Storage::open(db_path).map_err(|e| ApiError::internal(&e.to_string()))?;
+    let addrs = db
+        .list_addresses(Some(wallet), purpose)
+        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    let mut scanned = 0u32;
+    let mut exposed = Vec::new();
+    let mut hidden = Vec::new();
+    let mut incomplete = Vec::new();
+    let mut capped = false;
+    for addr in addrs.into_iter().take(limit) {
+        if addr.exposure == crate::storage::Exposure::Exposed {
+            continue; // sticky: never re-proven, never cleared
+        }
+        scanned += 1;
+        let sh = scripthash_hex(&addr.spk);
+        let history = match client.live_history(&sh) {
+            Ok(h) => h,
+            Err(e) => {
+                incomplete.push(serde_json::json!({
+                    "address": addr.address, "reason": format!("history failed: {e}"),
+                }));
+                continue;
+            }
+        };
+        // Most recent first (servers return oldest-first); cap bounds work.
+        let entries: Vec<_> = history.iter().rev().take(tx_cap).collect();
+        if history.len() > tx_cap {
+            capped = true;
+        }
+        let _ = db.record_addr_tx_count(wallet, &addr.purpose, addr.idx, history.len() as u32);
+        let mut proof = false;
+        let mut failed = false;
+        'tx: for entry in entries {
+            let raw = match client.live_raw_tx(&entry.tx_hash) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    failed = true;
+                    continue;
+                }
+                Err(_) => {
+                    failed = true;
+                    continue;
+                }
+            };
+            let tx = match parse_legacy(&hex::decode(raw.trim()).unwrap_or_default()) {
+                Ok(t) => t,
+                Err(_) => {
+                    failed = true;
+                    continue;
+                }
+            };
+            for vin in &tx.vin {
+                if vin.script_sig.is_empty() {
+                    continue;
+                }
+                let prev_txid = crate::transaction::serial_to_txid_hex(&vin.prev_txid);
+                let prev_raw = match client.live_raw_tx(&prev_txid) {
+                    Ok(Some(r)) => r,
+                    _ => {
+                        failed = true;
+                        continue;
+                    }
+                };
+                let prev_tx = match parse_legacy(&hex::decode(prev_raw.trim()).unwrap_or_default())
+                {
+                    Ok(t) => t,
+                    Err(_) => {
+                        failed = true;
+                        continue;
+                    }
+                };
+                match prev_tx.vout.get(vin.vout as usize) {
+                    Some(o) if o.script_pubkey == addr.spk => {
+                        proof = true;
+                        break 'tx;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if proof {
+            let _ = db.mark_exposed(wallet, &addr.purpose, addr.idx);
+            exposed.push(addr.address.clone());
+        } else if failed || history.len() > tx_cap {
+            incomplete.push(serde_json::json!({
+                "address": addr.address,
+                "reason": "history capped or fetch failed; exposure stays as-is",
+            }));
+        } else {
+            let _ = db.mark_hidden_if_unknown(wallet, &addr.purpose, addr.idx);
+            hidden.push(addr.address.clone());
+        }
+    }
+    Ok(serde_json::json!({
+        "scanned": scanned,
+        "exposed": exposed,
+        "hidden": hidden,
+        "incomplete": incomplete,
+        "capped": capped,
+        "note": "exposed requires positive proof of a signed spend (mempool included); hidden requires a complete clean scan; anything else stays as-is",
+    }))
+}
+
 #[derive(Deserialize, Default)]
 pub struct UtxoSyncAllReq {
     pub from: Option<u32>,
@@ -3742,28 +4672,29 @@ pub async fn utxo_sync_all(
     let network = state.network;
     let db_path = state.db_path.clone();
     let seed = session.seed.clone();
+    let derivation = session.derivation;
     let wallet_name = session.wallet.clone();
     let out = tokio::task::spawn_blocking(move || {
+        use crate::wallet::hd::AddressPurpose;
         let provider = ElectrumProvider::new(network, &url)
             .map_err(|e| ApiError::bad_request(&e.to_string()))?;
         let db = Storage::open(&db_path).map_err(|e| ApiError::internal(&e.to_string()))?;
         let mut per_address = Vec::new();
         let mut checked: u32 = 0;
+        let mut change_checked: u32 = 0;
         let mut synced_utxos: usize = 0;
         let mut total: i64 = 0;
         let mut gap: u32 = 0;
         let mut stopped_early = false;
         let mut height: Option<u32> = None;
         for index in from..from.saturating_add(limit) {
-            let addr = Wallet::address_at(&seed, network, index)
-                .map_err(|e| ApiError::internal(&e.to_string()))?;
-            let ((confirmed, unconfirmed), spk, entries, h) = provider
-                .client()
-                .live_snapshot(&addr.address)
-                .map_err(|e| ApiError::bad_request(&format!("electrum: {e}")))?;
-            height = Some(h);
+            let addr =
+                Wallet::address_at_full(&seed, network, derivation, AddressPurpose::Receive, index)
+                    .map_err(|e| ApiError::internal(&e.to_string()))?;
+            let snap = sync_one_electrum_address(&provider, &db, &wallet_name, &addr)?;
+            height = Some(snap.height);
             checked += 1;
-            if confirmed == 0 && unconfirmed == 0 && entries.is_empty() {
+            if snap.confirmed == 0 && snap.unconfirmed == 0 && snap.utxos == 0 {
                 gap += 1;
                 if gap >= 5 {
                     stopped_early = true;
@@ -3772,45 +4703,53 @@ pub async fn utxo_sync_all(
                 continue;
             }
             gap = 0;
-            let stale = db
-                .list_utxos(Some(addr.address.as_str()))
-                .map_err(|e| ApiError::internal(&e.to_string()))?;
-            for u in &stale {
-                let _ = db.delete_utxo(&u.txid_hex, u.vout);
-            }
-            for u in &entries {
-                total = total
-                    .checked_add(u.value_koinu)
-                    .ok_or_else(|| ApiError::internal("synced total overflows i64"))?;
-                db.upsert_utxo(&StoredUtxo {
-                    txid_hex: u.tx_hash.clone(),
-                    vout: u.tx_pos,
-                    address: addr.address.clone(),
-                    spk: spk.clone(),
-                    value_koinu: u.value_koinu,
-                    height: if u.height == 0 { None } else { Some(u.height) },
-                })
-                .map_err(|e| ApiError::internal(&e.to_string()))?;
-            }
-            let _ = db.record_address(
-                &wallet_name,
-                index,
-                &addr.address,
-                &addr.pubkey_compressed,
-                &addr.script_pubkey,
-            );
-            synced_utxos += entries.len();
+            total = total
+                .checked_add(snap.total_added)
+                .ok_or_else(|| ApiError::internal("synced total overflows i64"))?;
+            synced_utxos += snap.utxos;
             per_address.push(serde_json::json!({
+                "purpose": "receive",
                 "index": index,
                 "address": addr.address,
-                "confirmed_koinu": confirmed,
-                "unconfirmed_koinu": unconfirmed,
-                "utxos": entries.len(),
+                "confirmed_koinu": snap.confirmed,
+                "unconfirmed_koinu": snap.unconfirmed,
+                "utxos": snap.utxos,
+            }));
+        }
+        // Change branch: allocated indices are dense from 0, so scan the
+        // reserved range plus a 5-index discovery margin (never silently
+        // missing funded change, bounded even for large counters).
+        let next_change = db
+            .peek_change_index(&wallet_name)
+            .map_err(|e| ApiError::internal(&e.to_string()))?;
+        let (scan_from, scan_to) = change_scan_range(next_change);
+        for index in scan_from..scan_to {
+            let addr =
+                Wallet::address_at_full(&seed, network, derivation, AddressPurpose::Change, index)
+                    .map_err(|e| ApiError::internal(&e.to_string()))?;
+            let snap = sync_one_electrum_address(&provider, &db, &wallet_name, &addr)?;
+            height = Some(snap.height);
+            change_checked += 1;
+            if snap.confirmed == 0 && snap.unconfirmed == 0 && snap.utxos == 0 {
+                continue;
+            }
+            total = total
+                .checked_add(snap.total_added)
+                .ok_or_else(|| ApiError::internal("synced total overflows i64"))?;
+            synced_utxos += snap.utxos;
+            per_address.push(serde_json::json!({
+                "purpose": "change",
+                "index": index,
+                "address": addr.address,
+                "confirmed_koinu": snap.confirmed,
+                "unconfirmed_koinu": snap.unconfirmed,
+                "utxos": snap.utxos,
             }));
         }
         Ok::<_, ApiError>(serde_json::json!({
             "from": from,
             "checked": checked,
+            "change_checked": change_checked,
             "funded_addresses": per_address.len(),
             "synced_utxos": synced_utxos,
             "tracked_total_koinu": total,
@@ -3823,6 +4762,80 @@ pub async fn utxo_sync_all(
     .await
     .map_err(|e| ApiError::internal(&format!("sync-all task: {e}")))??;
     Ok(api_json(StatusCode::CREATED, &out))
+}
+
+/// Change-branch scan window: reserved indices plus a discovery margin,
+/// hard-capped. Post-backup sends land inside the margin, so gap-limit
+/// scanning never silently misses funded change.
+pub fn change_scan_range(next_change_idx: u32) -> (u32, u32) {
+    (0, next_change_idx.saturating_add(5).min(1000))
+}
+
+/// One Electrum address sync: snapshot, replace stale UTXOs, record the
+/// address. Shared by the receive and change loops of `utxo_sync_all`.
+struct ElectrumAddrSync {
+    confirmed: i64,
+    unconfirmed: i64,
+    utxos: usize,
+    total_added: i64,
+    height: u32,
+}
+
+fn sync_one_electrum_address(
+    provider: &ElectrumProvider,
+    db: &Storage,
+    wallet_name: &str,
+    addr: &wallet::Address,
+) -> Result<ElectrumAddrSync, ApiError> {
+    let ((confirmed, unconfirmed), spk, entries, height) = provider
+        .client()
+        .live_snapshot(&addr.address)
+        .map_err(|e| ApiError::bad_request(&format!("electrum: {e}")))?;
+    let stale = db
+        .list_utxos(Some(addr.address.as_str()))
+        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    for u in &stale {
+        let _ = db.delete_utxo(&u.txid_hex, u.vout);
+    }
+    let mut total_added: i64 = 0;
+    for u in &entries {
+        total_added = total_added
+            .checked_add(u.value_koinu)
+            .ok_or_else(|| ApiError::internal("synced total overflows i64"))?;
+        db.upsert_utxo(&StoredUtxo {
+            txid_hex: u.tx_hash.clone(),
+            vout: u.tx_pos,
+            address: addr.address.clone(),
+            spk: spk.clone(),
+            value_koinu: u.value_koinu,
+            height: if u.height == 0 { None } else { Some(u.height) },
+        })
+        .map_err(|e| ApiError::internal(&e.to_string()))?;
+    }
+    let _ = db.record_address(
+        wallet_name,
+        addr.purpose,
+        addr.index,
+        &addr.address,
+        &addr.pubkey_compressed,
+        &addr.script_pubkey,
+        crate::api::auth::now_unix(),
+    );
+    let _ = db.record_addr_snapshot(
+        wallet_name,
+        addr.purpose.name(),
+        addr.index,
+        confirmed,
+        unconfirmed,
+        crate::api::auth::now_unix(),
+    );
+    Ok(ElectrumAddrSync {
+        confirmed,
+        unconfirmed,
+        utxos: entries.len(),
+        total_added,
+        height,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4168,5 +5181,15 @@ mod tests {
         assert_eq!(ladder.len(), 8);
         assert_eq!(ladder.iter().filter(|s| s["current"] == true).count(), 1);
         assert_eq!(ladder[6]["name"], "fully-verified");
+    }
+
+    #[test]
+    fn change_scan_window_covers_post_backup_margin() {
+        // Fresh wallet: discovery margin only.
+        assert_eq!(change_scan_range(0), (0, 5));
+        // Restored counter 2 with post-backup sends at 2..4: covered.
+        assert_eq!(change_scan_range(2), (0, 7));
+        // Saturated + hard-capped.
+        assert_eq!(change_scan_range(u32::MAX), (0, 1000));
     }
 }

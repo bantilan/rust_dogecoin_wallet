@@ -13,6 +13,7 @@
 
 pub mod address;
 pub mod error;
+pub mod hd;
 pub mod kdf;
 pub mod seal;
 pub mod wif;
@@ -24,6 +25,8 @@ pub use address::{
     parse_p2pkh_script, parse_p2sh_script, HASH160_LEN,
 };
 pub use error::WalletError;
+#[allow(unused_imports)]
+pub use hd::{derive_sk, AddressPurpose, Derivation};
 #[allow(unused_imports)]
 pub use kdf::{derive_key, random_salt, KdfParams, KEY_LEN, SALT_LEN};
 pub use wif::{parse_secret_hex, parse_wif, wif_version, WifKey};
@@ -46,16 +49,31 @@ pub struct Wallet {
     pub kdf: KdfParams,
     /// `nonce || XChaCha20Poly1305(seed)`. Never log the plaintext.
     pub sealed_seed: Vec<u8>,
+    /// Address derivation scheme, fixed at creation and never reinterpreted.
+    pub derivation: hd::Derivation,
 }
 
 impl Wallet {
     /// Create a wallet: fresh random seed, sealed under the password-derived key.
     /// Returns the record plus the in-memory seed (for immediate first use).
+    /// Uses the legacy derivation chain (all historic wallets).
     pub fn create(
         name: &str,
         network: Network,
         password: &[u8],
         kdf: KdfParams,
+    ) -> Result<(Self, SecretBytes), WalletError> {
+        Self::create_with_derivation(name, network, password, kdf, hd::Derivation::Legacy)
+    }
+
+    /// Create a wallet with an explicit derivation scheme (`bip44` is
+    /// opt-in; existing behavior stays legacy).
+    pub fn create_with_derivation(
+        name: &str,
+        network: Network,
+        password: &[u8],
+        kdf: KdfParams,
+        derivation: hd::Derivation,
     ) -> Result<(Self, SecretBytes), WalletError> {
         if name.is_empty() {
             return Err(WalletError::InvalidInput(
@@ -73,6 +91,7 @@ impl Wallet {
                 salt,
                 kdf,
                 sealed_seed,
+                derivation,
             },
             SecretBytes::new(seed.to_vec()),
         ))
@@ -89,18 +108,36 @@ impl Wallet {
         Ok(SecretBytes::new(seed))
     }
 
-    /// First (index-0) receiving address without unlocking to a caller-visible
-    /// secret: needs the seed, so this takes it and returns only public data.
+    /// Legacy receive address (historic behavior, byte-identical).
     pub fn address_at(
         seed: &SecretBytes,
         network: Network,
         index: u32,
     ) -> Result<Address, WalletError> {
-        let sk = derive_ecdsa_sk(seed, index)?;
+        Self::address_at_full(
+            seed,
+            network,
+            hd::Derivation::Legacy,
+            hd::AddressPurpose::Receive,
+            index,
+        )
+    }
+
+    /// Address for `(derivation, purpose, index)`. Public data only.
+    pub fn address_at_full(
+        seed: &SecretBytes,
+        network: Network,
+        derivation: hd::Derivation,
+        purpose: hd::AddressPurpose,
+        index: u32,
+    ) -> Result<Address, WalletError> {
+        let sk = hd::derive_sk(seed, network, derivation, purpose, index)?;
         let pk = ecdsa::public_compressed_from_secret(&sk)?;
         let addr = p2pkh_address(&pk, network.p2pkh_prefix())?;
         Ok(Address {
             index,
+            purpose,
+            derivation,
             address: addr,
             pubkey_compressed: pk.to_vec(),
             script_pubkey: p2pkh_script(&hash160(&pk)),
@@ -112,6 +149,8 @@ impl Wallet {
 #[derive(Debug, Clone)]
 pub struct Address {
     pub index: u32,
+    pub purpose: hd::AddressPurpose,
+    pub derivation: hd::Derivation,
     pub address: String,
     pub pubkey_compressed: Vec<u8>,
     pub script_pubkey: Vec<u8>,
@@ -188,5 +227,46 @@ mod tests {
     #[test]
     fn empty_name_rejected() {
         assert!(Wallet::create("", Network::Testnet, b"pw", test_kdf()).is_err());
+    }
+
+    /// PINNED legacy vectors: fixed seed 0x42*32. These bytes must NEVER
+    /// change — existing wallets re-derive these exact keys/addresses.
+    /// The secret bytes were cross-checked with an independent python
+    /// hashlib implementation of the documented chain (attempt 0 both);
+    /// the address strings are self-pinned regression values (P2PKH
+    /// encoding itself is covered by independent vectors in
+    /// `tests/addresses.rs`).
+    #[test]
+    fn legacy_vectors_pinned() {
+        let seed = SecretBytes::new(vec![0x42u8; 32]);
+        for (index, sk_hex, testnet, mainnet) in [
+            (
+                0u32,
+                "dfae0bfc3459527d316b5d73eece511ceb7ec6e71a8eab7fd243a90700ee9e3d",
+                "njstuww83qkV7v52HSdgBRuDqoyb7GoExC",
+                "DLpqBwCD7sHmEwVqFczDw2JvbwbJ4kLLZT",
+            ),
+            (
+                1u32,
+                "4058291773a35dbb4cdb1d887bc4bebbdd7888c834218507879511bb0fbc2f9b",
+                "neJHzC8pfzyQkVhRFUzA2zqG4N86hDZhaN",
+                "DFFEGBPuk2WgsX8EDfLhnbExpVjoeKRakm",
+            ),
+        ] {
+            let sk = derive_ecdsa_sk(&seed, index).unwrap();
+            assert_eq!(hex::encode(sk), sk_hex);
+            assert_eq!(
+                Wallet::address_at(&seed, Network::Testnet, index)
+                    .unwrap()
+                    .address,
+                testnet
+            );
+            assert_eq!(
+                Wallet::address_at(&seed, Network::Mainnet, index)
+                    .unwrap()
+                    .address,
+                mainnet
+            );
+        }
     }
 }

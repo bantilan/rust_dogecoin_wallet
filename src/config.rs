@@ -86,6 +86,16 @@ pub struct WalletConfig {
     /// Each P2SH carrier output value (>= 1 DOGE).
     #[serde(default = "default_carrier")]
     pub carrier_output_koinu: i64,
+    /// Fresh change address per transaction (default on). When off, sends
+    /// with change require an explicit manual change address.
+    #[serde(default = "default_true")]
+    pub auto_change: bool,
+    /// Wallet-side dust policy (koinu): change below this is added to the
+    /// fee instead of creating an output — always disclosed, never silent.
+    /// This is a local default, not a consensus rule; the network decides
+    /// standardness at broadcast.
+    #[serde(default = "default_dust")]
+    pub dust_threshold_koinu: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +182,9 @@ fn default_tx_r_per_kb() -> i64 {
 fn default_carrier() -> i64 {
     100_000_000
 }
+fn default_dust() -> i64 {
+    1_000_000
+}
 fn default_m_cost() -> u32 {
     19456
 }
@@ -220,6 +233,8 @@ impl Default for WalletConfig {
             tx_c_min_koinu: default_tx_c_min(),
             tx_r_per_kb_koinu: default_tx_r_per_kb(),
             carrier_output_koinu: default_carrier(),
+            auto_change: true,
+            dust_threshold_koinu: default_dust(),
         }
     }
 }
@@ -289,6 +304,9 @@ impl Config {
         }
         if self.wallet.tx_r_per_kb_koinu < 100_000 {
             bail!("tx_r_per_kb_koinu below floor 100000/KB");
+        }
+        if self.wallet.dust_threshold_koinu < 0 {
+            bail!("dust_threshold_koinu must not be negative");
         }
         // Loopback-only guard for Stage 1: never bind a key-holding wallet publicly.
         if self.server.bind != "127.0.0.1" && self.server.bind != "::1" {

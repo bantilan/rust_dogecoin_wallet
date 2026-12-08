@@ -130,8 +130,16 @@ fn storage_wallet_save_load_list() {
     assert_eq!(back.sealed_seed, w.sealed_seed);
     assert_eq!(back.unlock(b"pw").unwrap().len(), 32);
     assert_eq!(db.list_wallets().unwrap(), vec!["w1".to_string()]);
-    db.record_address("w1", 0, "nAddr", &[0x02u8; 33], &[0x76u8; 25])
-        .unwrap();
+    db.record_address(
+        "w1",
+        rust_dogecoin_wallet::wallet::hd::AddressPurpose::Receive,
+        0,
+        "nAddr",
+        &[0x02u8; 33],
+        &[0x76u8; 25],
+        0,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -193,27 +201,31 @@ fn sample_backup_wallet() -> BackupWallet {
         t_cost: 1,
         p_cost: 1,
         sealed_seed_hex: hex::encode(vec![0x02u8; 56]),
+        derivation: None,
+        next_change_idx: None,
     }
 }
 
 #[test]
 fn backup_export_import_roundtrip() {
     let wallets = vec![sample_backup_wallet()];
-    let json = export_backup(b"envelope-pw", kdf(), &wallets).unwrap();
+    let json = export_backup(b"envelope-pw", kdf(), &wallets, &[], &[]).unwrap();
     // Envelope must not leak wallet names in cleartext.
     assert!(!json.contains("\"name\": \"w\""));
-    assert_eq!(import_backup(b"envelope-pw", &json).unwrap(), wallets);
-    assert!(export_backup(b"", kdf(), &wallets).is_err());
+    let back = import_backup(b"envelope-pw", &json).unwrap();
+    assert_eq!(back.wallets, wallets);
+    assert!(back.addresses.is_empty() && back.pairs.is_empty());
+    assert!(export_backup(b"", kdf(), &wallets, &[], &[]).is_err());
 }
 
 #[test]
 fn backup_rejects_wrong_password_version_tamper() {
-    let json = export_backup(b"pw1", kdf(), &[sample_backup_wallet()]).unwrap();
+    let json = export_backup(b"pw1", kdf(), &[sample_backup_wallet()], &[], &[]).unwrap();
     assert!(import_backup(b"pw2", &json).is_err());
     assert!(import_backup(b"", &json).is_err());
     assert!(import_backup(b"pw1", "not json").is_err());
     assert!(import_backup(b"pw1", "{}").is_err());
-    let bad_version = json.replace("\"version\": 1", "\"version\": 99");
+    let bad_version = json.replace("\"version\": 2", "\"version\": 99");
     assert_ne!(bad_version, json);
     assert!(import_backup(b"pw1", &bad_version).is_err());
     // Flipping a hex char in the sealed payload must fail AEAD (or parse).
@@ -243,13 +255,15 @@ fn backup_restore_into_fresh_db_unlocks_with_original_password() {
         t_cost: w.kdf.t_cost,
         p_cost: w.kdf.p_cost,
         sealed_seed_hex: hex::encode(&w.sealed_seed),
+        derivation: Some("legacy".to_string()),
+        next_change_idx: Some(3),
     };
-    let json = export_backup(b"envelope-pw", kdf(), &[backup]).unwrap();
+    let json = export_backup(b"envelope-pw", kdf(), &[backup], &[], &[]).unwrap();
 
     let fresh = Storage::open(":memory:").unwrap();
     let restored = import_backup(b"envelope-pw", &json).unwrap();
-    assert_eq!(restored.len(), 1);
-    for b in &restored {
+    assert_eq!(restored.wallets.len(), 1);
+    for b in &restored.wallets {
         let salt: [u8; 16] = hex::decode(&b.salt_hex).unwrap().try_into().unwrap();
         fresh
             .save_wallet(&Wallet {
@@ -258,6 +272,7 @@ fn backup_restore_into_fresh_db_unlocks_with_original_password() {
                 salt,
                 kdf: KdfParams::new(b.m_cost_kib, b.t_cost, b.p_cost).unwrap(),
                 sealed_seed: hex::decode(&b.sealed_seed_hex).unwrap(),
+                derivation: rust_dogecoin_wallet::wallet::hd::Derivation::Legacy,
             })
             .unwrap();
     }

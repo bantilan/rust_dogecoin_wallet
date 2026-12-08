@@ -292,6 +292,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/pq/keys", get(routes::pq_keys))
         .route("/api/pq/export", get(routes::pq_export))
         .route("/api/utxo/list", get(routes::utxo_list))
+        .route("/api/exposure/summary", get(routes::exposure_summary))
+        .route("/api/exposure/rescan", post(routes::exposure_rescan))
         .route("/api/address/lookup", get(routes::address_lookup))
         .route("/api/dashboard", get(routes::dashboard))
         .route("/api/settings", get(routes::settings_get))

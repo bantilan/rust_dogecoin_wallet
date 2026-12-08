@@ -1,12 +1,19 @@
 //! SQLite persistence (rusqlite, bundled) + encrypted backup export/import.
 //!
-//! Schema (created by [`Storage::open`]):
-//! - `wallets(name PK, network, salt, m_cost, t_cost, p_cost, sealed_seed)`
-//! - `addresses(wallet, idx, address, pubkey, spk)` — public data only.
+//! Schema (created by [`Storage::open`], upgraded by [`Storage::migrate`]):
+//! - `wallets(name PK, network, derivation, salt, m_cost, t_cost, p_cost, sealed_seed)`
+//! - `addresses(wallet, purpose, idx, address, pubkey, spk, created_at, exposure)`
+//!   — public data only; PK `(wallet, purpose, idx)`.
+//! - `addr_counters(wallet PK, next_change_idx, updated_at)` — change index
+//!   allocator (atomic reservation; gaps from abandoned builds are harmless).
 //! - `utxos(txid, vout, address, spk, value_koinu, height)` — koinu integers.
 //! - `txs(txid PK, mode, raw_hex, created_at, confirmations, block_height)`
-//! - `pq_pairs(txc_txid PK, ...)` — commit/reveal pairs + recovery payload
-//!   (added later; `CREATE TABLE IF NOT EXISTS` migrates old DBs in place).
+//! - `pq_pairs(txc_txid PK, ...)` — commit/reveal pairs + recovery payload.
+//!
+//! Migrations are backward-compatible and data-preserving: pre-existing
+//! tables gain columns/defaults, legacy `addresses` rows become
+//! `purpose='receive'` with `exposure='unknown'`, and wallets default to
+//! the `legacy` derivation. See [`Storage::migrate`] + migration tests.
 //!
 //! No secret is ever stored in cleartext: seeds stay AEAD-sealed blobs and
 //! passwords never touch the database. PQ pairs store PUBLIC material only
@@ -23,6 +30,7 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS wallets (
     name        TEXT PRIMARY KEY,
     network     TEXT NOT NULL,
+    derivation  TEXT NOT NULL DEFAULT 'legacy',
     salt        BLOB NOT NULL,
     m_cost      INTEGER NOT NULL,
     t_cost      INTEGER NOT NULL,
@@ -30,13 +38,27 @@ CREATE TABLE IF NOT EXISTS wallets (
     sealed_seed BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS addresses (
-    wallet  TEXT NOT NULL,
-    idx     INTEGER NOT NULL,
-    address TEXT NOT NULL,
-    pubkey  BLOB NOT NULL,
-    spk     BLOB NOT NULL,
-    PRIMARY KEY (wallet, idx)
+    wallet     TEXT NOT NULL,
+    purpose    TEXT NOT NULL DEFAULT 'receive',
+    idx        INTEGER NOT NULL,
+    address    TEXT NOT NULL,
+    pubkey     BLOB NOT NULL,
+    spk        BLOB NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    exposure   TEXT NOT NULL DEFAULT 'unknown',
+    confirmed_koinu   INTEGER NOT NULL DEFAULT 0,
+    unconfirmed_koinu INTEGER NOT NULL DEFAULT 0,
+    tx_count   INTEGER,
+    synced_at  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (wallet, purpose, idx)
 );
+CREATE TABLE IF NOT EXISTS addr_counters (
+    wallet          TEXT PRIMARY KEY,
+    next_change_idx INTEGER NOT NULL DEFAULT 0,
+    updated_at      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_addresses_spk ON addresses(spk);
+CREATE INDEX IF NOT EXISTS idx_addresses_addr ON addresses(address);
 CREATE TABLE IF NOT EXISTS utxos (
     txid         TEXT NOT NULL,
     vout         INTEGER NOT NULL,
@@ -102,6 +124,57 @@ fn parse_network(s: &str) -> Result<Network, WalletError> {
     }
 }
 
+/// Public-key exposure of a tracked address.
+/// - `Hidden`: no known public disclosure (fresh or fully tracked quiet).
+/// - `Exposed`: pubkey revealed by an observed spend (sticky — never auto-clears).
+/// - `Unknown`: insufficient data (pre-tracking rows, failed rescans).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Exposure {
+    Hidden,
+    Exposed,
+    #[default]
+    Unknown,
+}
+
+impl Exposure {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "hidden" => Self::Hidden,
+            "exposed" => Self::Exposed,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::Exposed => "exposed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Tracked wallet-owned address (public data only).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredAddress {
+    pub wallet: String,
+    pub purpose: String,
+    pub idx: u32,
+    pub address: String,
+    pub pubkey: Vec<u8>,
+    pub spk: Vec<u8>,
+    /// First-seen unix time (0 = migrated pre-tracking row, date unknown).
+    pub created_at: i64,
+    pub exposure: Exposure,
+    /// Last chain snapshot (0/never-synced when `synced_at` is 0).
+    pub confirmed_koinu: i64,
+    pub unconfirmed_koinu: i64,
+    /// Chain tx count from the last rescan (None = never scanned).
+    pub tx_count: Option<u32>,
+    pub synced_at: i64,
+}
+
 /// Tracked UTXO (koinu integers; value must be non-negative).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredUtxo {
@@ -136,7 +209,7 @@ pub fn now_unix() -> i64 {
 /// re-broadcast after a restart. PUBLIC material only — PQ secret keys are
 /// never persisted (they live in the login session and are only needed at
 /// build time; recovery reuses the stored public payload, never re-signs).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PqPair {
     pub txc_txid: String,
     pub mode: String,
@@ -183,9 +256,103 @@ impl Storage {
     /// Open (creating parent tables) a SQLite database. `:memory:` for tests.
     pub fn open(path: &str) -> Result<Self, WalletError> {
         let conn = Connection::open(path).map_err(|e| WalletError::Storage(e.to_string()))?;
+        // Concurrent writers (parallel builds reserving change indices)
+        // wait instead of failing with SQLITE_BUSY.
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| WalletError::Storage(e.to_string()))?;
-        Ok(Self { conn })
+        let db = Self { conn };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn table_columns(&self, table: &str) -> Result<Vec<String>, WalletError> {
+        // `table` is always an internal constant, never user input.
+        let mut stmt = self
+            .conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| WalletError::Storage(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        Ok(cols)
+    }
+
+    /// Backward-compatible migrations for pre-existing databases. Each step
+    /// is a no-op when already applied; the addresses rebuild runs inside
+    /// one transaction (all rows preserved or nothing changes).
+    fn migrate(&self) -> Result<(), WalletError> {
+        let err = |e: rusqlite::Error| WalletError::Storage(e.to_string());
+        // 1. Wallets gain a derivation tag (old rows stay legacy).
+        if !self
+            .table_columns("wallets")?
+            .contains(&"derivation".to_string())
+        {
+            self.conn
+                .execute_batch(
+                    "ALTER TABLE wallets ADD COLUMN derivation TEXT NOT NULL DEFAULT 'legacy';",
+                )
+                .map_err(err)?;
+        }
+        // 1b. Address stat columns (idempotent; covers any intermediate schema).
+        for (col, ddl) in [
+            ("confirmed_koinu", "INTEGER NOT NULL DEFAULT 0"),
+            ("unconfirmed_koinu", "INTEGER NOT NULL DEFAULT 0"),
+            ("tx_count", "INTEGER"),
+            ("synced_at", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !self.table_columns("addresses")?.contains(&col.to_string()) {
+                self.conn
+                    .execute_batch(&format!("ALTER TABLE addresses ADD COLUMN {col} {ddl};"))
+                    .map_err(err)?;
+            }
+        }
+        // 2. Addresses gain (purpose, created_at, exposure) with the PK
+        // widened to (wallet, purpose, idx). Legacy rows become
+        // purpose='receive' (the only kind that existed), exposure unknown.
+        if !self
+            .table_columns("addresses")?
+            .contains(&"purpose".to_string())
+        {
+            self.conn
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                     CREATE TABLE addresses_new (
+                         wallet     TEXT NOT NULL,
+                         purpose    TEXT NOT NULL DEFAULT 'receive',
+                         idx        INTEGER NOT NULL,
+                         address    TEXT NOT NULL,
+                         pubkey     BLOB NOT NULL,
+                         spk        BLOB NOT NULL,
+                         created_at INTEGER NOT NULL DEFAULT 0,
+                         exposure   TEXT NOT NULL DEFAULT 'unknown',
+                         confirmed_koinu   INTEGER NOT NULL DEFAULT 0,
+                         unconfirmed_koinu INTEGER NOT NULL DEFAULT 0,
+                         tx_count   INTEGER,
+                         synced_at  INTEGER NOT NULL DEFAULT 0,
+                         PRIMARY KEY (wallet, purpose, idx)
+                     );
+                     INSERT INTO addresses_new
+                         (wallet, purpose, idx, address, pubkey, spk, created_at, exposure,
+                          confirmed_koinu, unconfirmed_koinu, tx_count, synced_at)
+                         SELECT wallet, 'receive', idx, address, pubkey, spk, 0, 'unknown',
+                                0, 0, NULL, 0
+                         FROM addresses;
+                     DROP TABLE addresses;
+                     ALTER TABLE addresses_new RENAME TO addresses;
+                     CREATE INDEX IF NOT EXISTS idx_addresses_spk ON addresses(spk);
+                     CREATE INDEX IF NOT EXISTS idx_addresses_addr ON addresses(address);
+                     COMMIT;",
+                )
+                .map_err(|e| {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    err(e)
+                })?;
+        }
+        Ok(())
     }
 
     // ---- wallets ----
@@ -196,11 +363,12 @@ impl Storage {
         }
         self.conn
             .execute(
-                "INSERT INTO wallets (name, network, salt, m_cost, t_cost, p_cost, sealed_seed)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO wallets (name, network, derivation, salt, m_cost, t_cost, p_cost, sealed_seed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     w.name,
                     network_name(w.network),
+                    w.derivation.name(),
                     w.salt.as_slice(),
                     w.kdf.m_cost_kib,
                     w.kdf.t_cost,
@@ -215,7 +383,7 @@ impl Storage {
     pub fn load_wallet(&self, name: &str) -> Result<Option<Wallet>, WalletError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT network, salt, m_cost, t_cost, p_cost, sealed_seed FROM wallets WHERE name = ?1")
+            .prepare("SELECT network, derivation, salt, m_cost, t_cost, p_cost, sealed_seed FROM wallets WHERE name = ?1")
             .map_err(|e| WalletError::Storage(e.to_string()))?;
         let mut rows = stmt
             .query(params![name])
@@ -229,22 +397,25 @@ impl Storage {
         let net: String = row
             .get(0)
             .map_err(|e| WalletError::Storage(e.to_string()))?;
-        let salt_vec: Vec<u8> = row
+        let deriv: String = row
             .get(1)
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        let salt_vec: Vec<u8> = row
+            .get(2)
             .map_err(|e| WalletError::Storage(e.to_string()))?;
         let salt: [u8; SALT_LEN] = salt_vec
             .try_into()
             .map_err(|_| WalletError::Storage("wallet salt has wrong length".to_string()))?;
         let (m, t, p): (u32, u32, u32) = (
-            row.get(2)
-                .map_err(|e| WalletError::Storage(e.to_string()))?,
             row.get(3)
                 .map_err(|e| WalletError::Storage(e.to_string()))?,
             row.get(4)
                 .map_err(|e| WalletError::Storage(e.to_string()))?,
+            row.get(5)
+                .map_err(|e| WalletError::Storage(e.to_string()))?,
         );
         let sealed_seed: Vec<u8> = row
-            .get(5)
+            .get(6)
             .map_err(|e| WalletError::Storage(e.to_string()))?;
         Ok(Some(Wallet {
             name: name.to_string(),
@@ -252,6 +423,8 @@ impl Storage {
             salt,
             kdf: KdfParams::new(m, t, p)?,
             sealed_seed,
+            derivation: crate::wallet::hd::Derivation::parse(&deriv)
+                .unwrap_or(crate::wallet::hd::Derivation::Legacy),
         }))
     }
 
@@ -270,18 +443,348 @@ impl Storage {
 
     // ---- addresses (public only) ----
 
+    /// Record an owned address. First write wins (`DO NOTHING` on
+    /// conflict): derived material is deterministic, while `created_at`
+    /// (first-seen) and `exposure` must never be clobbered by re-listing.
+    // Seven data args (wallet key + full address record); a struct would
+    // just rename them at every call site.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_address(
         &self,
         wallet: &str,
+        purpose: crate::wallet::hd::AddressPurpose,
         idx: u32,
         address: &str,
         pubkey: &[u8],
         spk: &[u8],
+        created_at: i64,
     ) -> Result<(), WalletError> {
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO addresses (wallet, idx, address, pubkey, spk) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![wallet, idx, address, pubkey, spk],
+                "INSERT INTO addresses (wallet, purpose, idx, address, pubkey, spk, created_at, exposure)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'unknown')
+                 ON CONFLICT(wallet, purpose, idx) DO NOTHING",
+                params![
+                    wallet,
+                    purpose.name(),
+                    idx,
+                    address,
+                    pubkey,
+                    spk,
+                    created_at
+                ],
+            )
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn address_from_row(row: &rusqlite::Row<'_>) -> Result<StoredAddress, WalletError> {
+        let get = |i: usize| -> Result<String, WalletError> {
+            row.get(i).map_err(|e| WalletError::Storage(e.to_string()))
+        };
+        Ok(StoredAddress {
+            wallet: get(0)?,
+            purpose: get(1)?,
+            idx: row
+                .get(2)
+                .map_err(|e| WalletError::Storage(e.to_string()))?,
+            address: get(3)?,
+            pubkey: row
+                .get(4)
+                .map_err(|e| WalletError::Storage(e.to_string()))?,
+            spk: row
+                .get(5)
+                .map_err(|e| WalletError::Storage(e.to_string()))?,
+            created_at: row
+                .get(6)
+                .map_err(|e| WalletError::Storage(e.to_string()))?,
+            exposure: Exposure::parse(&get(7)?),
+            confirmed_koinu: row
+                .get(8)
+                .map_err(|e| WalletError::Storage(e.to_string()))?,
+            unconfirmed_koinu: row
+                .get(9)
+                .map_err(|e| WalletError::Storage(e.to_string()))?,
+            tx_count: row
+                .get(10)
+                .map_err(|e| WalletError::Storage(e.to_string()))?,
+            synced_at: row
+                .get(11)
+                .map_err(|e| WalletError::Storage(e.to_string()))?,
+        })
+    }
+
+    const ADDR_COLS: &'static str =
+        "wallet, purpose, idx, address, pubkey, spk, created_at, exposure,
+         confirmed_koinu, unconfirmed_koinu, tx_count, synced_at";
+
+    /// List tracked addresses, optionally filtered by wallet and purpose.
+    pub fn list_addresses(
+        &self,
+        wallet: Option<&str>,
+        purpose: Option<&str>,
+    ) -> Result<Vec<StoredAddress>, WalletError> {
+        let (sql, w, p) = match (wallet, purpose) {
+            (Some(_), Some(_)) => (
+                format!(
+                    "SELECT {} FROM addresses WHERE wallet = ?1 AND purpose = ?2 ORDER BY idx ASC",
+                    Self::ADDR_COLS
+                ),
+                wallet,
+                purpose,
+            ),
+            (Some(_), None) => (
+                format!(
+                    "SELECT {} FROM addresses WHERE wallet = ?1 ORDER BY purpose ASC, idx ASC",
+                    Self::ADDR_COLS
+                ),
+                wallet,
+                None,
+            ),
+            (None, _) => (
+                format!(
+                    "SELECT {} FROM addresses ORDER BY wallet ASC, purpose ASC, idx ASC",
+                    Self::ADDR_COLS
+                ),
+                None,
+                None,
+            ),
+        };
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        let mut rows = match (w, p) {
+            (Some(w), Some(p)) => stmt.query(params![w, p]),
+            (Some(w), None) => stmt.query(params![w]),
+            _ => stmt.query([]),
+        }
+        .map_err(|e| WalletError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows
+            .next()
+            .map_err(|e| WalletError::Storage(e.to_string()))?
+        {
+            out.push(Self::address_from_row(r)?);
+        }
+        Ok(out)
+    }
+
+    /// Find a tracked address of `wallet` by scriptPubKey (ownership checks,
+    /// exposure marking). `None` for foreign scripts.
+    pub fn find_address_by_spk(
+        &self,
+        wallet: &str,
+        spk: &[u8],
+    ) -> Result<Option<StoredAddress>, WalletError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM addresses WHERE wallet = ?1 AND spk = ?2 LIMIT 1",
+                Self::ADDR_COLS
+            ))
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![wallet, spk])
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        match rows
+            .next()
+            .map_err(|e| WalletError::Storage(e.to_string()))?
+        {
+            Some(r) => Ok(Some(Self::address_from_row(r)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Find ALL tracked addresses (any wallet) by scriptPubKey (broadcast
+    /// exposure marking: a spend exposes the key no matter who sent it).
+    pub fn find_addresses_by_spk_global(
+        &self,
+        spk: &[u8],
+    ) -> Result<Vec<StoredAddress>, WalletError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM addresses WHERE spk = ?1",
+                Self::ADDR_COLS
+            ))
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![spk])
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows
+            .next()
+            .map_err(|e| WalletError::Storage(e.to_string()))?
+        {
+            out.push(Self::address_from_row(r)?);
+        }
+        Ok(out)
+    }
+
+    /// Find a tracked address of `wallet` by address string.
+    pub fn find_address_by_string(
+        &self,
+        wallet: &str,
+        address: &str,
+    ) -> Result<Option<StoredAddress>, WalletError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM addresses WHERE wallet = ?1 AND address = ?2 LIMIT 1",
+                Self::ADDR_COLS
+            ))
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![wallet, address])
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        match rows
+            .next()
+            .map_err(|e| WalletError::Storage(e.to_string()))?
+        {
+            Some(r) => Ok(Some(Self::address_from_row(r)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// One-way exposure marking: `unknown`/`hidden` → `exposed`. An exposed
+    /// address is NEVER cleared back by any caller (stickiness enforced
+    /// here, not by convention).
+    pub fn mark_exposed(&self, wallet: &str, purpose: &str, idx: u32) -> Result<(), WalletError> {
+        self.conn
+            .execute(
+                "UPDATE addresses SET exposure = 'exposed'
+                 WHERE wallet = ?1 AND purpose = ?2 AND idx = ?3 AND exposure != 'exposed'",
+                params![wallet, purpose, idx],
+            )
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Record a chain snapshot for an address (sync time balances).
+    pub fn record_addr_snapshot(
+        &self,
+        wallet: &str,
+        purpose: &str,
+        idx: u32,
+        confirmed_koinu: i64,
+        unconfirmed_koinu: i64,
+        synced_at: i64,
+    ) -> Result<(), WalletError> {
+        self.conn
+            .execute(
+                "UPDATE addresses SET confirmed_koinu = ?1, unconfirmed_koinu = ?2,
+                 synced_at = ?3 WHERE wallet = ?4 AND purpose = ?5 AND idx = ?6",
+                params![
+                    confirmed_koinu,
+                    unconfirmed_koinu,
+                    synced_at,
+                    wallet,
+                    purpose,
+                    idx
+                ],
+            )
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Record the chain tx count observed by a rescan.
+    pub fn record_addr_tx_count(
+        &self,
+        wallet: &str,
+        purpose: &str,
+        idx: u32,
+        tx_count: u32,
+    ) -> Result<(), WalletError> {
+        self.conn
+            .execute(
+                "UPDATE addresses SET tx_count = ?1 WHERE wallet = ?2 AND purpose = ?3 AND idx = ?4",
+                params![tx_count, wallet, purpose, idx],
+            )
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Mark `hidden` only when currently `unknown` (a completed rescan with
+    /// no observed spends). Never touches `exposed`.
+    pub fn mark_hidden_if_unknown(
+        &self,
+        wallet: &str,
+        purpose: &str,
+        idx: u32,
+    ) -> Result<(), WalletError> {
+        self.conn
+            .execute(
+                "UPDATE addresses SET exposure = 'hidden'
+                 WHERE wallet = ?1 AND purpose = ?2 AND idx = ?3 AND exposure = 'unknown'",
+                params![wallet, purpose, idx],
+            )
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // ---- change index allocator ----
+
+    /// Next change index without reserving (previews). Display only.
+    pub fn peek_change_index(&self, wallet: &str) -> Result<u32, WalletError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT next_change_idx FROM addr_counters WHERE wallet = ?1")
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![wallet])
+            .map_err(|e| WalletError::Storage(e.to_string()))?;
+        match rows
+            .next()
+            .map_err(|e| WalletError::Storage(e.to_string()))?
+        {
+            Some(r) => r.get(0).map_err(|e| WalletError::Storage(e.to_string())),
+            None => Ok(0),
+        }
+    }
+
+    /// Atomically reserve the next change index (IMMEDIATE transaction;
+    /// concurrent builders serialize via the busy timeout and never share
+    /// an index). Reserved-but-unbuilt gaps are harmless (deterministic
+    /// rediscovery covers them) and never reused.
+    pub fn reserve_change_index(&self, wallet: &str) -> Result<u32, WalletError> {
+        let err = |e: rusqlite::Error| WalletError::Storage(e.to_string());
+        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
+        let result: Result<u32, WalletError> = (|| {
+            let next: u32 = self.peek_change_index(wallet)?;
+            let now = now_unix();
+            self.conn
+                .execute(
+                    "INSERT INTO addr_counters (wallet, next_change_idx, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(wallet) DO UPDATE SET next_change_idx = ?2, updated_at = ?3",
+                    params![wallet, next.saturating_add(1), now],
+                )
+                .map_err(err)?;
+            Ok(next)
+        })();
+        match result {
+            Ok(idx) => {
+                self.conn.execute_batch("COMMIT").map_err(err)?;
+                Ok(idx)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    /// Fast-forward the change counter (backup restore with a newer index).
+    /// Never moves backwards.
+    pub fn ensure_change_index(&self, wallet: &str, at_least: u32) -> Result<(), WalletError> {
+        self.conn
+            .execute(
+                "INSERT INTO addr_counters (wallet, next_change_idx, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(wallet) DO UPDATE SET
+                   next_change_idx = MAX(next_change_idx, ?2), updated_at = ?3",
+                params![wallet, at_least, now_unix()],
             )
             .map_err(|e| WalletError::Storage(e.to_string()))?;
         Ok(())
@@ -830,6 +1333,139 @@ mod tests {
         db.save_pair(&sample_pair()).unwrap();
         assert!(db.get_tx(&"aa".repeat(32)).unwrap().is_some());
         assert!(db.get_pair(&"cc".repeat(32)).unwrap().is_some());
+    }
+
+    /// Build a pre-change-protection database: old wallets/addresses
+    /// schemas with real rows, no new tables/columns.
+    fn legacy_db(path: &str) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE wallets (
+                name TEXT PRIMARY KEY, network TEXT NOT NULL, salt BLOB NOT NULL,
+                m_cost INTEGER NOT NULL, t_cost INTEGER NOT NULL, p_cost INTEGER NOT NULL,
+                sealed_seed BLOB NOT NULL);
+             CREATE TABLE addresses (
+                wallet TEXT NOT NULL, idx INTEGER NOT NULL, address TEXT NOT NULL,
+                pubkey BLOB NOT NULL, spk BLOB NOT NULL, PRIMARY KEY (wallet, idx));
+             CREATE TABLE utxos (
+                txid TEXT NOT NULL, vout INTEGER NOT NULL, address TEXT NOT NULL,
+                spk BLOB NOT NULL, value_koinu INTEGER NOT NULL, height INTEGER,
+                PRIMARY KEY (txid, vout));",
+        )
+        .unwrap();
+        let salt = vec![0x11u8; SALT_LEN];
+        conn.execute(
+            "INSERT INTO wallets (name, network, salt, m_cost, t_cost, p_cost, sealed_seed)
+             VALUES ('old', 'testnet', ?1, 8, 1, 1, X'aa')",
+            rusqlite::params![salt],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO addresses (wallet, idx, address, pubkey, spk)
+             VALUES ('old', 0, 'nAddr0', X'02', X'76'), ('old', 1, 'nAddr1', X'03', X'77')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO utxos (txid, vout, address, spk, value_koinu, height)
+             VALUES ('ab', 0, 'nAddr0', X'76', 500, NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_database_migrates_with_data_preserved() {
+        let path = std::env::temp_dir().join(format!("migrate_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        legacy_db(path.to_str().unwrap());
+        let db = Storage::open(path.to_str().unwrap()).unwrap();
+        // Wallet row intact, derivation defaulted to legacy.
+        let w = db.load_wallet("old").unwrap().unwrap();
+        assert_eq!(w.derivation, crate::wallet::hd::Derivation::Legacy);
+        // Address rows intact, purpose=receive, exposure=unknown, date 0.
+        let addrs = db.list_addresses(Some("old"), None).unwrap();
+        assert_eq!(addrs.len(), 2);
+        assert!(addrs.iter().all(|a| a.purpose == "receive"));
+        assert!(addrs
+            .iter()
+            .all(|a| a.exposure == Exposure::Unknown && a.created_at == 0));
+        assert_eq!(addrs[0].address, "nAddr0");
+        // UTXOs untouched; new allocator starts at 0.
+        assert_eq!(db.tracked_balance_koinu(None).unwrap(), 500);
+        assert_eq!(db.peek_change_index("old").unwrap(), 0);
+        // Reopening is a stable no-op (idempotent migration).
+        drop(db);
+        let db = Storage::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(db.list_addresses(Some("old"), None).unwrap().len(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn change_allocator_reserves_monotonically() {
+        let db = mem();
+        assert_eq!(db.reserve_change_index("w").unwrap(), 0);
+        assert_eq!(db.reserve_change_index("w").unwrap(), 1);
+        assert_eq!(db.peek_change_index("w").unwrap(), 2);
+        // Peek never allocates.
+        assert_eq!(db.peek_change_index("w").unwrap(), 2);
+        // Per-wallet independence + never-backwards fast-forward.
+        assert_eq!(db.reserve_change_index("other").unwrap(), 0);
+        db.ensure_change_index("w", 10).unwrap();
+        assert_eq!(db.peek_change_index("w").unwrap(), 10);
+        db.ensure_change_index("w", 4).unwrap();
+        assert_eq!(db.peek_change_index("w").unwrap(), 10);
+    }
+
+    #[test]
+    fn address_records_keep_first_write_and_exposure_is_sticky() {
+        use crate::wallet::hd::AddressPurpose;
+        let db = mem();
+        db.record_address("w", AddressPurpose::Change, 0, "c0", &[1], &[2], 100)
+            .unwrap();
+        // Re-record with different bytes/date: first write wins.
+        db.record_address("w", AddressPurpose::Change, 0, "cX", &[9], &[9], 200)
+            .unwrap();
+        let a = db.find_address_by_string("w", "c0").unwrap().unwrap();
+        assert_eq!((a.address.as_str(), a.created_at), ("c0", 100));
+        assert!(db.find_address_by_string("w", "cX").unwrap().is_none());
+        assert!(db.find_address_by_spk("w", &[2]).unwrap().is_some());
+        assert!(db.find_address_by_spk("w", &[0xFF]).unwrap().is_none());
+        // Exposure: unknown -> hidden -> exposed sticks forever.
+        assert_eq!(a.exposure, Exposure::Unknown);
+        db.mark_hidden_if_unknown("w", "change", 0).unwrap();
+        assert_eq!(
+            db.find_address_by_string("w", "c0")
+                .unwrap()
+                .unwrap()
+                .exposure,
+            Exposure::Hidden
+        );
+        db.mark_exposed("w", "change", 0).unwrap();
+        db.mark_hidden_if_unknown("w", "change", 0).unwrap();
+        assert_eq!(
+            db.find_address_by_string("w", "c0")
+                .unwrap()
+                .unwrap()
+                .exposure,
+            Exposure::Exposed
+        );
+        // Purpose filtering.
+        db.record_address("w", AddressPurpose::Receive, 0, "r0", &[1], &[3], 100)
+            .unwrap();
+        assert_eq!(
+            db.list_addresses(Some("w"), Some("change")).unwrap().len(),
+            1
+        );
+        assert_eq!(db.list_addresses(Some("w"), None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn corrupt_database_fails_open_gracefully() {
+        let path = std::env::temp_dir().join(format!("corrupt_{}.db", std::process::id()));
+        std::fs::write(&path, b"this is not a sqlite file at all").unwrap();
+        assert!(Storage::open(path.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

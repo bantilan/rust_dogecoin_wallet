@@ -27,14 +27,26 @@ fn emit_git_version() {
             println!("cargo:rerun-if-changed=.git/{ref_path}");
         }
     }
-    if let Ok(out) = std::process::Command::new("git")
+    match std::process::Command::new("git")
         .args(["rev-parse", "--short=7", "HEAD"])
         .output()
     {
-        if out.status.success() {
+        Ok(out) if out.status.success() => {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
+            if s.is_empty() {
+                println!(
+                    "cargo:warning=git rev-parse returned empty output; version baked as 'unknown'"
+                );
+            } else {
                 hash = s;
+            }
+        }
+        _ => {
+            // Missing git (tarball) is fine; a repo that fails rev-parse
+            // (concurrent git op, corruption) must scream, not silently
+            // ship a wrong version label.
+            if std::path::Path::new(".git/HEAD").exists() {
+                println!("cargo:warning=git rev-parse failed inside a git checkout; version baked as 'unknown' — rebuild after git settles");
             }
         }
     }

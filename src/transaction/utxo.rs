@@ -64,13 +64,26 @@ impl Selection {
 /// Cover `target_koinu` from `candidates`. Errors on empty set, non-positive
 /// target, or insufficient total (with both sums for the error message).
 pub fn select_utxos(candidates: &[Utxo], target_koinu: i64) -> Result<Selection, TxError> {
+    select_utxos_ranked(candidates, target_koinu, &|_| 0)
+}
+
+/// Exposure-aware selection: same smallest-sufficient greedy, but ordered
+/// by `rank` first (lower = preferred) and value second. Callers rank
+/// already-exposed UTXOs `0`, unknown `1`, hidden `2`, so spends consume
+/// exposed coins before revealing new public keys — without changing the
+/// minimal-inputs behavior inside each rank.
+pub fn select_utxos_ranked(
+    candidates: &[Utxo],
+    target_koinu: i64,
+    rank: &dyn Fn(&Utxo) -> u8,
+) -> Result<Selection, TxError> {
     if target_koinu <= 0 {
         return Err(TxError::InvalidInput(format!(
             "selection target must be positive, got {target_koinu}"
         )));
     }
     let mut sorted: Vec<&Utxo> = candidates.iter().filter(|u| u.value_koinu > 0).collect();
-    sorted.sort_by_key(|u| u.value_koinu);
+    sorted.sort_by_key(|u| (rank(u), u.value_koinu));
     let mut total = 0i64;
     let mut inputs = Vec::new();
     for u in sorted {
@@ -118,6 +131,28 @@ mod tests {
     fn exact_match_no_change() {
         let sel = select_utxos(&[utxo(0, 300), utxo(1, 300)], 600).unwrap();
         assert_eq!(sel.change(600).unwrap(), 0);
+    }
+
+    #[test]
+    fn ranked_prefers_exposed_before_hidden() {
+        // Same values; rank 0 (exposed) must win over rank 2 (hidden) even
+        // when the hidden coin is smaller.
+        let exposed = utxo(0, 1000);
+        let hidden = utxo(1, 100);
+        let sel = select_utxos_ranked(&[hidden.clone(), exposed.clone()], 500, &|u| {
+            if u.vout == 0 {
+                0
+            } else {
+                2
+            }
+        })
+        .unwrap();
+        assert_eq!(sel.inputs.len(), 1);
+        assert_eq!(sel.inputs[0].vout, 0);
+        // Within one rank, smallest-sufficient still applies.
+        let sel =
+            select_utxos_ranked(&[utxo(0, 1000), utxo(1, 100), utxo(2, 500)], 550, &|_| 1).unwrap();
+        assert_eq!(sel.total_koinu, 600);
     }
 
     #[test]
